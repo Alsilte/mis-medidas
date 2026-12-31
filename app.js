@@ -11,15 +11,146 @@ function load() {
   try { const d = JSON.parse(localStorage.getItem(KEY)); if (d && Array.isArray(d.entries)) return d; } catch {}
   return emptyDb();
 }
-let db = load(), demo = false;
+// Dónde se guarda: en la base de datos con tu cuenta (Cuenta), en Claude si se abre como artifact, o solo en este navegador
+const CLAUDE = !!self.CLOUD, CUENTA = !CLAUDE && self.Cuenta || null, CLOUD = CLAUDE || !!CUENTA;
+let user = null, login = false;
+let db = CLOUD ? emptyDb() : load(), demo = false;
+let store = null, server = emptyDb(), ready = !CLOUD, notice = 'Cargando tus medidas…';
+const stored = () => CLOUD ? { profile: server.profile, entries: server.entries.slice() } : load();
 // Pide al navegador que no borre los datos por su cuenta si falta espacio
 const keep = () => { navigator.storage?.persist?.().catch(() => {}); };
-function save() {
+
+// Devuelve true solo cuando el guardado está confirmado
+let queue = Promise.resolve(), writing = 0;
+async function save() {
   if (demo) return true;
+  if (CLOUD) return queue = queue.then(push);
   try { localStorage.setItem(KEY, JSON.stringify(db)); keep(); return true; }
   catch { toast('No se ha podido guardar en este navegador.'); return false; }
 }
-const rows = () => db.profile ? C.derive(db.profile, db.entries) : [];
+// Escribe en la cuenta solo lo que ha cambiado: un documento por medición
+async function push() {
+  if (!store) { toast('Entra en tu cuenta para guardar.'); return false; }
+  const want = cleanImport(db) || db, same = (x, y) => JSON.stringify(x) === JSON.stringify(y), ops = [];
+  if (want.profile && !same(want.profile, server.profile)) ops.push([() => store.doc('profile/me').set(want.profile), () => { server.profile = want.profile; }]);
+  for (const e of want.entries) {
+    const i = server.entries.findIndex(x => x.id === e.id);
+    if (i < 0 || !same(server.entries[i], e)) ops.push([() => store.doc('entries/' + e.id).set(e), () => { server.entries = [...server.entries.filter(x => x.id !== e.id), e]; }]);
+  }
+  for (const e of server.entries) if (!want.entries.some(y => y.id === e.id)) ops.push([() => store.doc('entries/' + e.id).delete(), () => { server.entries = server.entries.filter(x => x.id !== e.id); }]);
+  if (!ops.length) return true;
+  writing++;
+  try {
+    if (CUENTA) {
+      // Sin red la escritura queda guardada en el dispositivo y sube sola más tarde
+      const all = Promise.all(ops.map(([send]) => send())); let late = false;
+      all.catch(() => { if (late) toast('Un cambio no se ha podido subir a tu cuenta. Revisa tu historial.'); });
+      late = await Promise.race([all.then(() => false), new Promise(r => setTimeout(r, navigator.onLine ? 5000 : 700, true))]);
+      ops.forEach(([, done]) => done());
+      if (late) setTimeout(() => toast('Sin conexión. Guardado en este dispositivo; se subirá solo cuando vuelva.'), 50);
+    } else for (const [send, done] of ops) { await send(); done(); }
+    return true;
+  } catch (e) {
+    toast(['quota_exceeded', 'resource-exhausted'].includes(e?.code) ? 'Se ha llegado al límite de guardado. Prueba más tarde.' : 'No se ha podido guardar. Comprueba la conexión y prueba otra vez.');
+    db = stored(); return false;
+  } finally { writing--; if (!writing) setTimeout(sync); }
+}
+
+// Lo que llega de la cuenta, también lo apuntado desde otro dispositivo
+const snap = { profile: null, entries: null };
+function sync() {
+  if (writing || !snap.profile || !snap.entries) return;
+  const data = cleanImport({ profile: snap.profile.exists ? snap.profile.data() : null, entries: snap.entries.docs.map(d => d.data()) })
+    || cleanImport({ profile: null, entries: snap.entries.docs.map(d => d.data()) });
+  // Una copia sin confirmar y vacía no significa que no haya nada guardado
+  if (!ready && !data.entries.length && !data.profile && (snap.entries.metadata.fromCache || snap.profile.metadata.fromCache)) return;
+  const first = !ready, before = JSON.stringify(server);
+  server = data; ready = true; clearTimeout(slow);
+  if (CUENTA && !moved && !snap.entries.metadata.fromCache && !snap.profile.metadata.fromCache) setTimeout(moveOld);
+  if (demo) return;
+  if (first) { db = stored(); return route(); }
+  if (JSON.stringify(server) === before && JSON.stringify(server) === JSON.stringify(db)) return;
+  db = stored();
+  const v = location.hash.slice(1) || 'resumen';
+  if (['resumen', 'analisis', 'historial'].includes(v)) keepScroll(route);
+  else if ($('#rep') && db.profile) $('#rep').textContent = text();
+}
+const say = t => { notice = t; if (!ready) route(); else toast(t); };
+let slow, stop = [];
+function listen() {
+  const lost = () => say('Se ha perdido la conexión con tus datos. Cierra la página y vuelve a abrirla.');
+  stop = [store.collection('entries').limit(1000).onSnapshot(s => { snap.entries = s; sync(); }, lost),
+    store.doc('profile/me').onSnapshot(s => { snap.profile = s; sync(); }, lost)];
+}
+async function connect() {
+  slow = setTimeout(() => { if (!ready && !login) say('Está tardando más de lo normal. En cuanto haya conexión, tus medidas aparecerán solas.'); }, 10000);
+  if (CUENTA) return CUENTA.onUser(u => {
+    if (leaving || (u && user && u.uid === user.uid)) return;
+    stop.forEach(f => f?.()); stop = [];
+    user = u; login = !u; ready = false; server = emptyDb(); snap.profile = snap.entries = null; if (!demo) db = emptyDb();
+    store = u ? CUENTA.store(u.uid) : null;
+    if (u) { demo = false; db = emptyDb(); notice = 'Cargando tus medidas…'; }
+    route(); if (u) listen();
+  });
+  store = await self.claude?.use?.('db').catch(() => null);
+  if (!store) { clearTimeout(slow); return say('Para ver tus medidas, abre esta página con tu cuenta de Claude.'); }
+  listen();
+}
+// Lo que se apuntó en este dispositivo antes de tener cuenta pasa a la cuenta una sola vez
+let moved = false;
+async function moveOld() {
+  moved = true; const old = load(); if (!old.entries.length && !old.profile) return;
+  const n = await merge(old); if (n === null) { moved = false; return; }
+  try { localStorage.setItem(KEY + '.antes', localStorage.getItem(KEY)); localStorage.removeItem(KEY); } catch {}
+  route(); if (n) toast(`${n === 1 ? '1 medición de este dispositivo ya está' : `${n} mediciones de este dispositivo ya están`} en tu cuenta.`);
+}
+// Suma mediciones a las que hay: no borra nada ni repite. Devuelve las nuevas, o null si falla
+let fresh = [];
+async function merge(d) {
+  const old = demo ? stored() : db, wasDemo = demo, ids = new Set(old.entries.map(e => e.id)), sig = e => `${e.date}|${e.weight}|${e.waist}`, sigs = new Set(old.entries.map(sig));
+  fresh = d.entries.filter(e => !ids.has(e.id) && !sigs.has(sig(e)));
+  demo = false; db = { profile: old.profile || d.profile, entries: [...old.entries, ...fresh] };
+  if (await save()) return fresh.length;
+  db = old; if (wasDemo) route(); return null;
+}
+
+// ---------- Entrar ----------
+const AUTH_ERR = {
+  'auth/invalid-credential': 'El correo o la contraseña no son correctos.', 'auth/wrong-password': 'El correo o la contraseña no son correctos.', 'auth/user-not-found': 'El correo o la contraseña no son correctos.',
+  'auth/email-already-in-use': 'Ya hay una cuenta con ese correo. Pulsa «Entrar».', 'auth/invalid-email': 'Ese correo no es válido.',
+  'auth/weak-password': 'Elige una contraseña más larga.', 'auth/password-does-not-meet-requirements': 'Elige una contraseña más larga, con letras y números.',
+  'auth/too-many-requests': 'Demasiados intentos. Espera unos minutos.', 'auth/network-request-failed': 'No hay conexión a internet.',
+  'auth/admin-restricted-operation': 'Esta app no admite cuentas nuevas.', 'auth/operation-not-allowed': 'Esta app no admite cuentas nuevas.',
+};
+function entrar() {
+  view.innerHTML = head('Mis medidas', 'Tu progreso', 'Entra con tu cuenta para que tus medidas no se pierdan. Solo tendrás que hacerlo una vez en cada dispositivo.') +
+    `<form class="in" id="lform" novalidate><section>
+    <div class="f"><label for="mail">Correo</label><div class="box"><input id="mail" type="email" autocomplete="username" autocapitalize="none" spellcheck="false"></div></div>
+    <div class="f" style="margin-top:18px"><label for="pass">Contraseña</label><div class="box"><input id="pass" type="password" autocomplete="current-password"></div><small>Para una cuenta nueva, 8 caracteres o más.</small></div>
+    <div class="row" style="margin-top:22px"><button class="btn main" type="submit">Entrar</button><button class="btn" type="button" data-create>Crear cuenta</button></div>
+    <div class="row" style="margin-top:12px"><button class="btn" type="button" data-reset>He olvidado la contraseña</button></div></section></form>
+    <div class="row center" style="margin-top:16px"><button class="btn" data-demo>Verla con datos de ejemplo</button></div>`;
+}
+let asking = false;
+async function access(how) {
+  if (asking) return; clearErr();
+  const mail = $('#mail').value.trim(), pass = $('#pass').value;
+  if (!/^\S+@\S+\.\S+$/.test(mail)) { setErr('mail', 'Escribe tu correo.'); return $('#mail').focus(); }
+  if (how !== 'reset' && pass.length < (how === 'create' ? 8 : 1)) { setErr('pass', how === 'create' ? 'Escribe una contraseña de 8 caracteres o más.' : 'Escribe tu contraseña.'); return $('#pass').focus(); }
+  asking = true;
+  try {
+    await CUENTA[how](mail, pass);
+    if (how === 'reset') toast('Si ese correo tiene cuenta, te llegará un mensaje para cambiar la contraseña.');
+  } catch (e) { toast(AUTH_ERR[e?.code] || 'No se ha podido entrar. Prueba otra vez.'); }
+  asking = false;
+}
+let leaving = false;
+async function leave() {
+  leaving = true;
+  try { await CUENTA.leave(); try { localStorage.removeItem(DRAFT); } catch {} location.reload(); }
+  catch { leaving = false; toast('Hay cambios sin subir. Conéctate a internet antes de cerrar sesión.'); }
+}
+const rows = () => C.derive(db.profile, db.entries);
 
 function demoDb() {
   const at = n => { const d = new Date(); d.setDate(d.getDate() - n); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
@@ -55,7 +186,7 @@ const chips = (name, list, cur) => `<div class="chips" role="group">${list.map((
 const svg24 = d => `<svg viewBox="0 0 24 24" aria-hidden="true">${d}</svg>`;
 // Barra superior: guía a la izquierda, título en el centro, perfil a la derecha
 const head = (title, sub = '', lead = '') => `<header class="top"><div class="in"><div class="bar"><div>${sub ? `<p>${sub}</p>` : ''}<h1>${title}</h1></div>
-  ${db.profile ? `<a href="#guia" aria-label="Cómo medirte">${svg24('<path d="M9 9a3 3 0 1 1 4.4 2.7c-1 .6-1.4 1.2-1.4 2.300M12 17.8v.1"/>')}</a><a href="#perfil" aria-label="Tu perfil">${svg24('<circle cx="12" cy="8" r="3.8"/><path d="M4.5 20.5c.8-4.4 3.8-6.3 7.5-6.3s6.7 1.9 7.5 6.3"/>')}</a>` : ''}
+  ${db.profile || db.entries.length ? `<a href="#guia" aria-label="Cómo medirte">${svg24('<path d="M9 9a3 3 0 1 1 4.4 2.7c-1 .6-1.4 1.2-1.4 2.300M12 17.8v.1"/>')}</a><a href="#perfil" aria-label="Tu perfil">${svg24('<circle cx="12" cy="8" r="3.8"/><path d="M4.5 20.5c.8-4.4 3.8-6.3 7.5-6.3s6.7 1.9 7.5 6.3"/>')}</a>` : ''}
   </div>${lead ? `<p class="lead">${lead}</p>` : ''}</div></header>`;
 function setErr(id, msg) {
   const f = document.getElementById(id).closest('.f, .takes'); f.classList.add('bad');
@@ -66,7 +197,7 @@ function clearErr() { document.querySelectorAll('.bad').forEach(e => e.classList
 // ---------- Progreso ----------
 const METRICS = [['weight', 'Peso', 'kg'], ['fat', 'Grasa', '%'], ['waist', 'Cintura', 'cm'], ['lean', 'Masa magra', 'kg'], ['chest', 'Pecho', 'cm'], ['hip', 'Cadera', 'cm'], ['arm', 'Brazo', 'cm'], ['thigh', 'Muslo', 'cm'], ['calf', 'Gemelo', 'cm'], ['neck', 'Cuello', 'cm'], ['back', 'Espalda', 'cm']];
 let metric = 'weight';
-const goalOf = k => k === 'weight' ? db.profile.goalWeight : k === 'fat' ? db.profile.goalFat : null;
+const goalOf = k => k === 'weight' ? db.profile?.goalWeight : k === 'fat' ? db.profile?.goalFat : null;
 const ICON = {
   bien: '<svg viewBox="0 0 38 38" aria-hidden="true"><circle cx="19" cy="19" r="19" fill="#17391f"/><path d="M12 19.500l5 5 9.5-11" fill="none" stroke="var(--good)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   ojo: '<svg viewBox="0 0 38 38" aria-hidden="true"><circle cx="19" cy="19" r="19" fill="#45201e"/><path d="M19 10.500v10.500M19 26.500v.5" stroke="var(--red)" stroke-width="3.4" stroke-linecap="round"/></svg>',
@@ -105,6 +236,7 @@ const fbItem = f => `<li class="${f.tone}">${ICON[f.tone]}<div><span class="tag"
 
 function resumen() {
   const r = rows(), p = db.profile; if (!r.length) return empty('Resumen');
+  if (!p) return resumenSinPerfil(r);
   const last = r[r.length - 1], adult = C.ageAt(p, last.date) >= 18;
   const f = C.latest(r, 'fat'), w = C.latest(r, 'weight'), l = C.latest(r, 'lean'), en = C.energy(p, r), ind = C.indicators(p, r), fb = C.feedback(p, r);
   const range = f && C.fatRange(p, f.date), fl = f && C.LEVELS.fat(f.fat, range), bl = w && C.LEVELS.bmi(w.bmi);
@@ -120,6 +252,20 @@ function resumen() {
     ${fb.length ? `<section><h2>Lo más importante</h2><ul class="fb">${fb.slice(0, 2).map(fbItem).join('')}</ul><div class="row" style="margin-top:18px"><a class="btn main" href="#compartir">Pedir valoración</a><a class="btn" href="#analisis">Ver análisis</a></div></section>` : ''}</div></div>`;
 }
 
+// Con mediciones pero sin perfil se enseña todo lo que no depende de la altura ni de la edad
+const askProfile = n => `<h2>Completa tu perfil</h2><p class="mute">Con tu sexo, año de nacimiento y altura calculo el IMC, las calorías y el feedback de tus ${n} mediciones.</p><a class="btn main" href="#perfil">Completar perfil</a>`;
+function resumenSinPerfil(r) {
+  const last = r[r.length - 1];
+  const tiles = [['heart', 'weight', 'Peso', 'kg'], ['bolt', 'waist', 'Cintura', 'cm'], ['bell', 'arm', 'Brazo', 'cm'], ['flame', 'hip', 'Cadera', 'cm']].map(([i, k, n, u]) => {
+    const s = C.series(r, k); if (!s.length) return '';
+    const a = s[0], b = s[s.length - 1];
+    return tile(i, n, `${fmt(b[k])}<small> ${u}</small>`, s.length > 1 ? `${signed(b[k] - a[k])} ${u} en ${C.span(C.daysBetween(a.date, b.date))}` : C.dateText(b.date, true));
+  }).join('');
+  view.innerHTML = head('Resumen', C.dateText(last.date, true)) + `<div class="in"><div class="tiles">${tiles}</div>
+    <div class="row"><a class="btn" href="#analisis">Ver gráficas</a><a class="btn" href="#historial">Ver historial</a></div>
+    <div class="two"><section>${askProfile(r.length)}</section><div>${figure()}</div></div></div>`;
+}
+
 function analisis() {
   const r = rows(); if (!r.length) return empty('Análisis');
   const have = METRICS.filter(([k]) => C.series(r, k).length);
@@ -127,7 +273,7 @@ function analisis() {
   view.innerHTML = head('Análisis', esc(C.headline(db.profile, r))) + `<div class="in">
     ${metric ? `<section>${chips('metric', have, metric)}<svg class="tape" id="tape" role="img"></svg></section>` : ''}
     <div class="two">${metric ? '<section><h2 id="ptitle"></h2><div class="plot" id="plot"></div></section>' : ''}
-    <section><h2>Qué dicen tus datos</h2><ul class="fb">${C.feedback(db.profile, r).map(fbItem).join('')}</ul></section></div></div>`;
+    <section>${db.profile ? `<h2>Qué dicen tus datos</h2><ul class="fb">${C.feedback(db.profile, r).map(fbItem).join('')}</ul>` : askProfile(r.length)}</section></div></div>`;
   draw();
 }
 
@@ -271,7 +417,7 @@ function saveDraft() {
   document.querySelectorAll('#form input[inputmode]').forEach(i => { if (i.value) d[i.id] = i.value; });
   try { localStorage.setItem(DRAFT, JSON.stringify(d)); } catch {}
 }
-function submitEntry() {
+async function submitEntry() {
   clearErr();
   const e = readForm(), errs = [];
   for (const [k, [a, b]] of Object.entries(LIMITS)) if (e[k] !== null && !(e[k] >= a && e[k] <= b)) errs.push(setErr(k, `Escribe un número entre ${a} y ${b}.`));
@@ -282,8 +428,9 @@ function submitEntry() {
   if (!some) { toast('Escribe al menos una medida.'); $('#weight').focus(); return; }
   if (editing) db.entries = db.entries.map(x => x.id === editing ? { ...e, id: editing } : x);
   else db.entries.push({ ...e, id: Date.now() });
-  if (!save()) return;
-  if (!editing && !demo) try { localStorage.removeItem(DRAFT); } catch {}
+  const btn = $('#form button[type=submit]'); if (btn.disabled) return; btn.disabled = true;
+  const wasNew = !editing, ok = await save(); btn.disabled = false; if (!ok) return;
+  if (wasNew && !demo) try { localStorage.removeItem(DRAFT); } catch {}
   editing = null; go('resumen'); toast('Medición guardada.');
 }
 
@@ -340,16 +487,16 @@ let ask = 'general', own = '';
 const text = () => C.report(db.profile, rows(), ask, own);
 function compartir() {
   if (!db.entries.length) return empty('Compartir');
-  const can = !!navigator.share;
+  const can = !CLAUDE && !!navigator.share;
   view.innerHTML = head('Compartir', 'Valoración con Gemini', 'Se envía un informe con tus medidas, tu grasa y tu pregunta. Gratis, sin claves ni API.') +
   `<div class="in"><div class="two"><section><h2>Qué quieres preguntarle</h2>${chips('ask', Object.entries(C.ASKS).map(([k, v]) => [k, v[0]]), ask)}
       <div class="f" style="margin:18px 0 22px"><label for="own">Algo más (opcional)</label><textarea id="own" rows="2" placeholder="Por ejemplo: me duele la rodilla, ¿qué ejercicios evito?">${esc(own)}</textarea></div>
       <button class="btn main wide" data-share>${can ? 'Compartir' : 'Copiar informe'}</button>
-      <div class="row" style="margin-top:12px">${can ? '<button class="btn" data-copy>Copiar texto</button>' : ''}<a class="btn" href="https://gemini.google.com/app" target="_blank" rel="noopener">Abrir Gemini</a></div></section>
+      <div class="row" style="margin-top:12px">${can ? '<button class="btn" data-copy>Copiar texto</button>' : ''}${CLAUDE ? '<button class="btn" data-file>Guardar archivo</button>' : ''}<a class="btn" href="https://gemini.google.com/app" target="_blank" rel="noopener">Abrir Gemini</a></div></section>
     <section><h2>Qué hacer</h2><ol class="steps">${(can ? [
       ['Pulsa Compartir', 'Se abre el menú de compartir de tu móvil.'], ['Elige Gemini', 'Recibe el informe como un archivo de texto con tu pregunta dentro.'],
       ['Escribe «Lee el archivo y responde»', 'Envíalo y tendrás tu valoración.'], ['Si no sale Gemini', 'Usa Copiar texto, abre Gemini y pega.']]
-    : [['Pulsa Copiar informe', 'Este navegador no tiene menú de compartir.'], ['Abre Gemini', 'Con el botón de al lado o en tu móvil.'], ['Pega y envía', 'La pregunta ya va incluida.']]
+    : [['Pulsa Copiar informe', 'El informe queda copiado, con tu pregunta dentro.'], ['Abre Gemini', 'Con el botón «Abrir Gemini».'], ['Pega y envía', 'Mantén pulsado el cuadro de texto, toca Pegar y envía.']]
     ).map(([a, b]) => `<li><div><b>${a}</b>${b}</div></li>`).join('')}</ol></section></div>
   <section><details open><summary>Ver lo que se envía</summary><pre id="rep"></pre></details>
     <p class="small mute" style="margin-top:14px">El informe no lleva tu nombre. Al enviarlo, Google lo trata según la privacidad de tu cuenta de Gemini. Es orientación, no consejo médico.</p></section></div>`;
@@ -365,8 +512,16 @@ async function copy() {
   }
   toast('Informe copiado. Pégalo en Gemini.');
 }
+async function saveFile(filename, data) {
+  if (!CLAUDE) {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([data])); a.download = filename; a.click();
+    return setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  }
+  try { await (await self.claude.use('downloads')).save({ filename, data }); }
+  catch (e) { if (e?.code !== 'declined') toast('Desde aquí no se puede guardar el archivo. Prueba en el navegador.'); }
+}
 async function share() {
-  if (!navigator.share) return copy();
+  if (CLAUDE || !navigator.share) return copy();
   // Gemini acepta archivos en el menú de compartir; donde no se pueda, va como texto
   const file = new File([text()], 'mi-progreso.txt', { type: 'text/plain' });
   const data = navigator.canShare?.({ files: [file] }) ? { files: [file] } : { text: text() };
@@ -378,7 +533,7 @@ async function share() {
 let sex = null, goal = null;
 function perfil() {
   const p = db.profile, first = !p; sex = p ? p.sex : sex; goal = p ? p.goal : goal || 'perder';
-  view.innerHTML = head(first ? 'Mis medidas' : 'Tu perfil', first ? 'Tu progreso' : '', first ? db.entries.length ? `Ya tienes ${db.entries.length} mediciones guardadas. Completa estos datos para verlas.` : 'Apunta tus medidas, mira tu progreso y pide una valoración a Gemini. Todo se guarda solo en este dispositivo.' : '') + (first ? '<div class="row center" style="margin-bottom:16px"><button class="btn" data-demo>Verla con datos de ejemplo</button></div>' : '') +
+  view.innerHTML = head(first && !db.entries.length ? 'Mis medidas' : 'Tu perfil', first && !db.entries.length ? 'Tu progreso' : '', !first ? '' : db.entries.length ? `Ya tienes ${db.entries.length} mediciones guardadas. Con estos datos calculo tu IMC, tus calorías y el feedback.` : `Apunta tus medidas, mira tu progreso y pide una valoración a Gemini. ${CUENTA ? 'Todo se guarda en tu cuenta.' : CLAUDE ? 'Todo se guarda en tu cuenta de Claude.' : 'Todo se guarda solo en este dispositivo.'}`) + (first && !db.entries.length ? '<div class="row center" style="margin-bottom:16px"><button class="btn" data-demo>Verla con datos de ejemplo</button></div>' : '') +
   `<form class="in" id="pform" novalidate><section><h2>${first ? 'Empieza por aquí' : 'Tus datos'}</h2>
     <div class="f" id="sexf" style="margin-bottom:18px"><label>Sexo, para la fórmula de la grasa</label>${chips('sex', [['hombre', 'Hombre'], ['mujer', 'Mujer']], sex)}</div>
     <div class="grid">${field('birth', 'Año de nacimiento', '', show(p?.birth))}${field('height', 'Altura', 'cm', show(p?.height))}${field('train', 'Entrenos por semana', 'días', show(p?.train))}</div></section>
@@ -386,11 +541,11 @@ function perfil() {
     <div class="grid" style="margin-top:18px">${field('goalWeight', 'Peso objetivo', 'kg', show(p?.goalWeight), 'opcional')}${field('goalFat', 'Grasa objetivo', '%', show(p?.goalFat), 'opcional')}</div>
     <div class="f" style="margin-top:18px"><label for="about">Algo que Gemini deba saber</label><textarea id="about" rows="2" placeholder="Lesiones, alergias, horarios, tipo de entreno">${esc(p?.about)}</textarea></div>
     <div style="margin-top:22px"><button class="btn main" type="submit">${first ? 'Empezar' : 'Guardar perfil'}</button></div></section></form>` +
-  `<div class="in" style="margin-top:14px"><section class="two"><div><h2>Copia de seguridad</h2><p>Tus datos están solo en este dispositivo. Si borras los datos del navegador, se pierden. Guarda una copia de vez en cuando. Al cargar una, sus mediciones se suman a las que ya tienes.</p>
-      <div class="row">${first || demo ? '' : '<button class="btn" data-export>Guardar copia</button>'}<label class="btn" for="imp" style="cursor:pointer">Cargar copia</label><input type="file" id="imp" accept=".json,application/json" hidden></div></div>
-    <div><h2>Tenerla como app</h2><p>En Android, abre el menú de Chrome y toca «Añadir a pantalla de inicio». En iPhone, toca Compartir en Safari y luego «Añadir a pantalla de inicio». En iPhone hazlo antes de apuntar nada: la app instalada guarda sus datos aparte.</p></div></section></div>`;
+  `<div class="in" style="margin-top:14px"><section class="two"><div><h2>${CUENTA ? 'Tu cuenta' : 'Copia de seguridad'}</h2><p>${CUENTA && !demo ? `Has entrado como ${esc(user?.email)}. ${snap.entries?.metadata.hasPendingWrites ? 'Hay cambios esperando conexión para subir.' : 'Tus medidas están guardadas en internet.'} Si cambias de móvil, entra con el mismo correo y aparecerán.` : CLAUDE ? 'Tus medidas se guardan en tu cuenta de Claude y las ves en cualquier dispositivo donde entres con ella. Solo se borran si borras este artifact.' : 'Tus datos están solo en este dispositivo. Si borras los datos del navegador, se pierden. Guarda una copia de vez en cuando.'} Al cargar una, sus mediciones se suman a las que ya tienes.</p>
+      <div class="row">${first || demo ? '' : '<button class="btn" data-export>Guardar copia</button>'}<label class="btn" for="imp" style="cursor:pointer">Cargar copia</label><input type="file" id="imp" accept=".json,application/json" hidden>${CUENTA && !demo ? '<button class="btn" data-leave>Cerrar sesión</button>' : ''}</div></div>
+    <div><h2>Tenerla como app</h2><p>${CLAUDE ? 'Guarda el enlace en la pantalla de inicio del móvil desde el menú del navegador. Ábrela siempre con tu cuenta de Claude.' : `En Android, abre el menú de Chrome y toca «Añadir a pantalla de inicio». En iPhone, toca Compartir en Safari y luego «Añadir a pantalla de inicio».${CUENTA ? '' : ' En iPhone hazlo antes de apuntar nada: la app instalada guarda sus datos aparte.'}`}</p></div></section></div>`;
 }
-function submitProfile() {
+async function submitProfile() {
   clearErr();
   const v = {}, errs = [], y = new Date().getFullYear();
   for (const [k, a, b, req] of [['birth', y - 100, y - 14, 1], ['height', 120, 230, 1], ['train', 0, 14], ['goalWeight', 30, 300], ['goalFat', 3, 60]]) {
@@ -402,13 +557,10 @@ function submitProfile() {
   if (errs.length) { document.getElementById(errs[0]).focus(); return; }
   const first = !db.profile;
   db.profile = { ...v, birth: Math.round(v.birth), sex, goal, about: $('#about').value.trim() };
-  if (!save()) return;
+  if (!await save()) return;
   go(first && !db.entries.length ? 'medir' : 'resumen'); if (!first) toast('Perfil guardado.');
 }
-function exportData() {
-  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(db, null, 1)], { type: 'application/json' }));
-  a.download = `mis-medidas-${C.today()}.json`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-}
+const exportData = () => saveFile(`mis-medidas-${C.today()}.json`, JSON.stringify(db, null, 1));
 // Solo se aceptan campos conocidos y con el tipo correcto
 function cleanImport(d) {
   const p = d?.profile, n = v => isNum(v) ? v : null;
@@ -429,14 +581,12 @@ function cleanImport(d) {
 async function importData(file) {
   let d = null; try { d = cleanImport(JSON.parse(await file.text())); } catch {}
   if (!d) return toast('Ese archivo no es una copia de esta app.');
-  // Se suma a lo que ya hay: no borra nada ni repite mediciones
-  const old = demo ? load() : db, wasDemo = demo, ids = new Set(old.entries.map(e => e.id)), sig = e => `${e.date}|${e.weight}|${e.waist}`, sigs = new Set(old.entries.map(sig));
-  const fresh = d.entries.filter(e => !ids.has(e.id) && !sigs.has(sig(e)));
-  demo = false; db = { profile: old.profile || d.profile, entries: [...old.entries, ...fresh] };
-  if (!save()) { db = old; if (wasDemo) route(); return; }
+  if (CLOUD && !ready) return toast('Entra primero en tu cuenta.');
+  if (await merge(d) === null) return;
   go('resumen');
-  if (!fresh.length) return toast('Esas mediciones ya estaban guardadas.');
-  toast(`${fresh.length === 1 ? '1 medición añadida' : `${fresh.length} mediciones añadidas`}.${db.profile ? '' : ' Completa tu perfil para verlas.'}`, 'Deshacer', () => { db = old; save(); route(); });
+  const added = fresh.map(e => e.id);
+  if (!added.length) return toast('Esas mediciones ya estaban guardadas.');
+  toast(`${added.length === 1 ? '1 medición añadida' : `${added.length} mediciones añadidas`}.`, 'Deshacer', async () => { const f = new Set(added); db.entries = db.entries.filter(e => !f.has(e.id)); await save(); route(); });
 }
 
 // ---------- Navegación ----------
@@ -444,9 +594,16 @@ const VIEWS = { resumen, analisis, historial, medir, guia, compartir, perfil };
 function go(v) { if (location.hash === '#' + v) route(); else location.hash = v; }
 function route(ev) {
   let v = location.hash.slice(1); if (!VIEWS[v]) v = 'resumen';
-  if (!db.profile) v = 'perfil';
+  if (!ready && !demo) {
+    $('#tabs').hidden = true;
+    if (login) { if (!$('#lform')) entrar(); return; }
+    view.innerHTML = head('Mis medidas') + `<div class="in"><section role="status" style="text-align:center">${figure()}<p class="mute" style="margin:14px auto 0">${notice}</p></section></div>`;
+    return;
+  }
+  // Sin perfil se pueden ver las mediciones, pero no medir con pinza ni pedir valoración
+  if (!db.profile && (!db.entries.length || ['medir', 'guia', 'compartir'].includes(v))) v = 'perfil';
   if (v !== 'medir') editing = null;
-  $('#tabs').hidden = !db.profile;
+  $('#tabs').hidden = !db.profile && !db.entries.length;
   document.querySelectorAll('#tabs a').forEach(a => a.hash === '#' + v ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
   VIEWS[v]();
   demoBar();
@@ -469,15 +626,19 @@ view.addEventListener('click', ev => {
   else if (d.goal) { goal = d.goal; press(); }
   else if (d.edit) { editing = Number(d.edit); go('medir'); }
   else if (d.del) {
-    const old = db.entries; db.entries = old.filter(e => e.id !== Number(d.del)); save(); keepScroll(historial); demoBar();
-    toast('Medición borrada.', 'Deshacer', () => { db.entries = old; save(); route(); });
+    const gone = db.entries.find(e => e.id === Number(d.del)); db.entries = db.entries.filter(e => e !== gone); keepScroll(route);
+    save().then(ok => ok ? toast('Medición borrada.', 'Deshacer', async () => { db.entries.push(gone); await save(); route(); }) : route());
   }
   else if ('cancel' in d) { editing = null; go('historial'); }
   else if ('share' in d) share();
   else if ('copy' in d) copy();
+  else if ('create' in d) access('create');
+  else if ('reset' in d) access('reset');
+  else if ('leave' in d) leave();
   else if ('export' in d) exportData();
+  else if ('file' in d) saveFile('mi-progreso.txt', text());
   else if ('demo' in d) { demo = true; db = demoDb(); metric = 'weight'; go('resumen'); }
-  else if ('exit' in d) { demo = false; db = load(); go('resumen'); }
+  else if ('exit' in d) { demo = false; db = stored(); go('resumen'); }
 });
 function demoBar() { if (demo && !$('.demo')) view.insertAdjacentHTML('afterbegin', '<div class="demo"><div class="in"><span>Datos de ejemplo, no se guardan</span><button data-exit>Salir</button></div></div>'); }
 view.addEventListener('input', ev => {
@@ -486,10 +647,10 @@ view.addEventListener('input', ev => {
   if (ev.target.closest('#form')) { fatLive(); saveDraft(); }
 });
 view.addEventListener('change', ev => { if (ev.target.id === 'imp' && ev.target.files[0]) importData(ev.target.files[0]); });
-view.addEventListener('submit', ev => { ev.preventDefault(); ev.target.id === 'form' ? submitEntry() : submitProfile(); });
+view.addEventListener('submit', ev => { ev.preventDefault(); ({ form: submitEntry, pform: submitProfile, lform: () => access('enter') })[ev.target.id](); });
 addEventListener('hashchange', route);
 let rt; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(draw, 120); });
 route();
-if (!demo && db.entries.length) keep();
-if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+if (CLOUD) connect(); else if (db.entries.length) keep();
+if (!CLAUDE && 'serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 }

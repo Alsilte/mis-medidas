@@ -62,6 +62,7 @@
   const sane = v => isFinite(v) && v > 1 && v < 70 ? v : null;
 
   function fatOf(p, e) {
+    if (!p) return null;
     if (e.fatMethod === 'pinza') return fatFolds(p, e.folds, e.date);
     if (e.fatMethod === 'cinta') return fatTape(p, e);
     if (e.fatMethod === 'bascula') return isNum(e.fatManual) ? e.fatManual : null;
@@ -78,7 +79,7 @@
           ...e, fat,
           fatKg: fat !== null && w ? w * fat / 100 : null,
           lean: fat !== null && w ? w * (1 - fat / 100) : null,
-          bmi: w ? w / (p.height / 100) ** 2 : null,
+          bmi: p && w ? w / (p.height / 100) ** 2 : null,
         };
       });
   }
