@@ -11,7 +11,7 @@
   const METHOD_NAME = { pinza: 'pinza de pliegues', cinta: 'cinta métrica', bascula: 'báscula u otro aparato' };
   const GOAL_NAME = { perder: 'perder grasa', ganar: 'ganar músculo', recomponer: 'perder grasa y ganar músculo a la vez', mantener: 'mantenerme' };
   const TAPE = [
-    ['neck', 'Cuello'], ['chest', 'Pecho'], ['waist', 'Cintura'], ['hip', 'Cadera'],
+    ['neck', 'Cuello'], ['back', 'Espalda'], ['chest', 'Pecho'], ['waist', 'Cintura'], ['hip', 'Cadera'],
     ['arm', 'Brazo'], ['thigh', 'Muslo'], ['calf', 'Gemelo'],
   ];
 
@@ -31,7 +31,8 @@
     const [y, m, d] = s.split('-').map(Number);
     return new Date(y, m - 1, d).toLocaleDateString('es-ES', { day: 'numeric', month: 'short', ...(year ? { year: 'numeric' } : {}) });
   };
-  const span = days => days < 14 ? `${days} ${days === 1 ? 'día' : 'días'}` : `${Math.round(days / 7)} semanas`;
+  const span = days => days < 14 ? `${days} ${days === 1 ? 'día' : 'días'}` : days < 120 ? `${Math.round(days / 7)} semanas`
+    : days < 700 ? `${Math.round(days / 30.44)} meses` : `${fmt(days / 365.25)} años`;
 
   const ageAt = (p, date) => Number(date.slice(0, 4)) - p.birth;
   const mean = a => { const v = (a || []).filter(isNum); return v.length ? v.reduce((x, y) => x + y, 0) / v.length : null; };
@@ -92,6 +93,7 @@
     return r;
   }
 
+  // Con más de cuatro meses entre medidas no se habla de ritmo: ese hueco no dice nada de lo que haces ahora
   // Ritmo semanal de peso: compara con la medición más reciente hecha al menos 14 días antes (o 7, si no hay)
   function weightRate(rows) {
     const w = series(rows, 'weight'), last = w[w.length - 1];
@@ -100,7 +102,8 @@
     const ref = older(14) || older(7);
     if (!ref) return null;
     const days = daysBetween(ref.date, last.date), kg = last.weight - ref.weight;
-    return { days, kg, perWeek: kg / (days / 7), pct: kg / ref.weight * 100 / (days / 7) };
+    if (days > 120) return null;
+    return { from: ref.date, days, kg, perWeek: kg / (days / 7), pct: kg / ref.weight * 100 / (days / 7) };
   }
 
   function feedback(p, rows, now = today()) {
@@ -128,14 +131,16 @@
     if (low) add('ojo', 'No bajes más por tu cuenta', 'Tu peso o tu grasa ya están en valores bajos. Seguir bajando puede afectar a las hormonas, al descanso y a la salud. Háblalo con un médico o dietista.');
 
     const rate = low && p.goal !== 'ganar' ? null : weightRate(rows);
-    const waistDelta = c.length > 1 ? c[c.length - 1].waist - c[0].waist : null;
+    // La cintura se compara en el mismo periodo que el peso
+    const c0 = rate && c.filter(e => e.date <= rate.from).pop(), c1 = c[c.length - 1];
+    const waistDelta = c0 && c1 !== c0 ? c1.waist - c0.waist : null;
     if (rate) {
       const r = rate.pct, txt = `${signed(rate.perWeek, 2)} kg por semana (${signed(r, 2)} % de tu peso)`;
       if (p.goal === 'perder') {
         if (r < -1) add('ojo', 'Estás bajando muy rápido', `Vas a ${txt}. Por encima del 1 % semanal es más fácil perder músculo. Come algo más y mantén la proteína y la fuerza.`);
         else if (r <= -0.25) add('bien', 'Buen ritmo de bajada', `Vas a ${txt}, dentro de lo recomendable para perder grasa conservando músculo.`);
         else if (r <= 0.15) {
-          if (waistDelta !== null && waistDelta <= -1) add('bien', 'El peso no se mueve, la cintura sí', `Has perdido ${fmt(-waistDelta)} cm de cintura con el peso casi estable. Es buena señal: probablemente bajas grasa y mantienes músculo.`);
+          if (waistDelta !== null && waistDelta <= -1) add('bien', 'El peso no se mueve, la cintura sí', `Has perdido ${fmt(-waistDelta)} cm de cintura en ${span(rate.days)} con el peso casi estable. Es buena señal: probablemente bajas grasa y mantienes músculo.`);
           else add('info', 'Peso estable', `Vas a ${txt}. Si llevas así tres semanas o más, recorta un poco la comida o camina más cada día.`);
         } else add('ojo', 'El peso sube', `Vas a ${txt} y tu objetivo es perder grasa. Mira si han cambiado las comidas del fin de semana, el picoteo o el descanso.`);
       } else if (p.goal === 'ganar') {
@@ -259,7 +264,7 @@
     if (!last) return L.join('\n');
 
     L.push('', `ÚLTIMA MEDICIÓN (${dateText(last.date, true)})`);
-    if (isNum(last.weight)) L.push(`- Peso: ${fmt(last.weight)} kg (IMC ${fmt(last.bmi)})`);
+    if (isNum(last.weight)) L.push(`- Peso: ${fmt(last.weight, 2)} kg (IMC ${fmt(last.bmi)})`);
     if (last.fat !== null) {
       L.push(`- Grasa corporal: ${fmt(last.fat)} %, medida con ${METHOD_NAME[last.fatMethod]}`);
       if (last.fatMethod === 'pinza') L.push(`  Pliegues: ${SITES[p.sex].map(s => `${SITE_NAME[s].toLowerCase()} ${fmt(mean(last.folds[s]))} mm`).join(', ')} (Jackson-Pollock de 3 pliegues y Siri)`);
@@ -283,10 +288,10 @@
         }).filter(Boolean);
       if (lines.length) L.push('', 'CAMBIO DESDE EL PRINCIPIO', ...lines);
 
-      const shown = rows.length > 12 ? [rows[0], ...rows.slice(-11)] : rows;
-      L.push('', `HISTORIAL${rows.length > 12 ? ' (primera medición y las 11 últimas)' : ''}`, 'Fecha | Peso kg | Grasa % (método) | Cintura cm | Nota');
+      const shown = rows.length > 20 ? [rows[0], ...rows.slice(-19)] : rows;
+      L.push('', `HISTORIAL${rows.length > 20 ? ' (primera medición y las 19 últimas)' : ''}`, 'Fecha | Peso kg | Grasa % (método) | Cintura cm | Nota');
       for (const e of shown) L.push([
-        dateText(e.date, true), isNum(e.weight) ? fmt(e.weight) : '-',
+        dateText(e.date, true), isNum(e.weight) ? fmt(e.weight, 2) : '-',
         e.fat !== null ? `${fmt(e.fat)} (${{ pinza: 'pinza', cinta: 'cinta', bascula: 'báscula' }[e.fatMethod]})` : '-',
         isNum(e.waist) ? fmt(e.waist) : '-', (e.note || '').replace(/\s+/g, ' ').trim() || '-',
       ].join(' | '));
