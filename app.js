@@ -1,0 +1,485 @@
+{
+const C = Calc, { fmt, signed, isNum } = C;
+const KEY = 'medidas.v1', DRAFT = 'medidas.borrador';
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const view = $('#view');
+
+// ---------- Datos ----------
+const emptyDb = () => ({ profile: null, entries: [] });
+function load() {
+  try { const d = JSON.parse(localStorage.getItem(KEY)); if (d && Array.isArray(d.entries)) return d; } catch {}
+  return emptyDb();
+}
+let db = load(), demo = false;
+function save() {
+  if (demo) return true;
+  try { localStorage.setItem(KEY, JSON.stringify(db)); return true; }
+  catch { toast('No se ha podido guardar en este navegador.'); return false; }
+}
+const rows = () => db.profile ? C.derive(db.profile, db.entries) : [];
+
+function demoDb() {
+  const at = n => { const d = new Date(); d.setDate(d.getDate() - n); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+  const raw = [
+    [70, 84.6, 94, 39, 104, 35, 60, [18, 31, 20], 'Empiezo hoy'],
+    [56, 83.9, 93, 39, 104, 35, 60, [17, 30, 19], ''],
+    [42, 83.0, 91.5, 38.8, 103.5, 35.2, 59.5, [16, 28, 18.5], 'Tres días de gimnasio por semana'],
+    [28, 82.4, 90.5, 38.6, 103.5, 35.4, 59.5, [15, 26.5, 18], ''],
+    [14, 81.6, 89.5, 38.5, 103, 35.5, 59, [14, 25, 17], 'Duermo mejor'],
+    [0, 80.9, 88.5, 38.5, 103, 35.7, 59, [13.5, 23.5, 16.5], ''],
+  ];
+  return {
+    profile: { sex: 'hombre', birth: new Date().getFullYear() - 38, height: 178, goal: 'perder', goalWeight: 78, goalFat: 15, train: 3, about: '' },
+    entries: raw.map(([n, weight, waist, neck, chest, arm, thigh, f, note], i) => ({
+      id: i + 1, date: at(n), weight, waist, neck, chest, arm, thigh, fatMethod: 'pinza', note,
+      folds: { pecho: [f[0], f[0] + .5, f[0] - .5], abdomen: [f[1], f[1], f[1]], muslo: [f[2], f[2], f[2]] },
+    })),
+  };
+}
+
+// ---------- Utilidades ----------
+let toastT;
+function toast(text, label, fn) {
+  const t = $('#toast'); t.textContent = text;
+  if (label) { const b = document.createElement('button'); b.textContent = label; b.onclick = () => { t.className = ''; fn(); }; t.append(b); }
+  t.className = 'on'; clearTimeout(toastT); toastT = setTimeout(() => t.className = '', label ? 8000 : 4000);
+}
+const parse = s => { s = String(s).trim().replace(',', '.'); return s === '' ? null : /^\d+(\.\d+)?$/.test(s) ? Number(s) : NaN; };
+const show = v => isNum(v) ? String(v).replace('.', ',') : '';
+const field = (id, label, unit, val = '', hint = '', small = '') => `<div class="f"><label for="${id}">${label}</label>
+  <div class="box"><input id="${id}" inputmode="decimal" autocomplete="off" value="${esc(val)}" placeholder="${esc(hint)}"><span>${unit}</span></div>${small ? `<small>${small}</small>` : ''}</div>`;
+const chips = (name, list, cur) => `<div class="chips" role="group">${list.map(([k, t]) => `<button type="button" data-${name}="${k}" aria-pressed="${k === cur}">${t}</button>`).join('')}</div>`;
+const svg24 = d => `<svg viewBox="0 0 24 24" aria-hidden="true">${d}</svg>`;
+// Barra superior: guía a la izquierda, título en el centro, perfil a la derecha
+const head = (title, sub = '', lead = '') => `<header class="top"><div class="in"><div class="bar">
+  ${db.profile ? `<a href="#guia" aria-label="Cómo medirte">${svg24('<circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.6 2.6 0 1 1 3.8 2.3c-.9.5-1.3 1-1.3 2M12 16.8v.1"/>')}</a>` : '<span></span>'}
+  <div><h1>${title}</h1>${sub ? `<p>${sub}</p>` : ''}</div>
+  ${db.profile ? `<a href="#perfil" aria-label="Tu perfil">${svg24('<circle cx="12" cy="8" r="3.8"/><path d="M4.5 20.5c.8-4.4 3.8-6.3 7.5-6.300s6.7 1.9 7.5 6.3"/>')}</a>` : '<span></span>'}
+  </div>${lead ? `<p class="lead">${lead}</p>` : ''}</div></header>`;
+function setErr(id, msg) {
+  const f = document.getElementById(id).closest('.f, .takes'); f.classList.add('bad');
+  const p = document.createElement('div'); p.className = 'err'; p.textContent = msg; f.after(p); return id;
+}
+function clearErr() { document.querySelectorAll('.bad').forEach(e => e.classList.remove('bad')); document.querySelectorAll('.err').forEach(e => e.remove()); }
+
+// ---------- Progreso ----------
+const METRICS = [['weight', 'Peso', 'kg'], ['fat', 'Grasa', '%'], ['waist', 'Cintura', 'cm'], ['lean', 'Masa magra', 'kg'], ['chest', 'Pecho', 'cm'], ['hip', 'Cadera', 'cm'], ['arm', 'Brazo', 'cm'], ['thigh', 'Muslo', 'cm'], ['calf', 'Gemelo', 'cm'], ['neck', 'Cuello', 'cm']];
+let metric = 'weight';
+const goalOf = k => k === 'weight' ? db.profile.goalWeight : k === 'fat' ? db.profile.goalFat : null;
+const ICON = {
+  bien: '<svg viewBox="0 0 38 38" aria-hidden="true"><circle cx="19" cy="19" r="19" fill="#dcf6e8"/><path d="M12 19.500l5 5 9.5-11" fill="none" stroke="var(--good)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  ojo: '<svg viewBox="0 0 38 38" aria-hidden="true"><circle cx="19" cy="19" r="19" fill="#fde4e6"/><path d="M19 10.500v10.500M19 26.500v.5" stroke="var(--red)" stroke-width="3.4" stroke-linecap="round"/></svg>',
+  info: '<svg viewBox="0 0 38 38" aria-hidden="true"><circle cx="19" cy="19" r="19" fill="#dcebfd"/><path d="M19 17.500v9.500M19 11.500v.5" stroke="var(--blue)" stroke-width="3.4" stroke-linecap="round"/></svg>',
+};
+const TAG = { bien: 'Va bien', ojo: 'Atención', info: 'Para saber' };
+
+const empty = title => { view.innerHTML = head(title) + `<div class="in"><section style="text-align:center">${figure()}<h2 style="margin-top:14px">Haz tu primera medición</h2>
+  <p class="mute" style="margin-inline:auto">Con el peso y la cintura ya puedes empezar. La grasa puedes añadirla cuando quieras.</p>
+  <div class="row center"><a class="btn main" href="#medir">Medirme ahora</a><a class="btn" href="#guia">Ver cómo se mide</a></div></section></div>`; };
+
+// Figura con anillo: el anillo entero es tu peso, repartido en masa magra y grasa
+function figure(fat = null) {
+  const R = 118, len = 2 * Math.PI * R, gap = 13, part = fat === null ? 0 : fat / 100 * len;
+  const arc = (from, size, color) => `<circle cx="150" cy="150" r="${R}" fill="none" stroke="${color}" stroke-width="9" stroke-linecap="round" stroke-dasharray="${Math.max(size - gap, 1)} ${len}" stroke-dashoffset="${-from - gap / 2}" transform="rotate(-90 150 150)"/>`;
+  return `<svg class="ring" viewBox="0 0 300 300" role="img" aria-label="${fat === null ? 'Figura del cuerpo' : `Tu peso: ${fmt(100 - fat)} % masa magra y ${fmt(fat)} % grasa`}">
+    <defs><linearGradient id="rg" x1="0" y1="1" x2="1" y2="0"><stop stop-color="#1b86f7"/><stop offset="1" stop-color="#4b55e0"/></linearGradient><radialGradient id="gl"><stop stop-color="#cfe5ff"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient></defs>
+    <circle cx="150" cy="150" r="112" fill="#fff"/><circle cx="150" cy="150" r="108" fill="url(#gl)"/>
+    ${fat === null ? arc(0, len + gap, 'url(#rg)') : arc(0, part, 'var(--teal)') + arc(part, len - part, 'url(#rg)')}
+    <ellipse cx="150" cy="284" rx="42" ry="6" fill="#8fbdf5" opacity=".5"/><g transform="translate(85.5 2) scale(.645)">${BODY}</g></svg>`;
+}
+function spark(s, k) {
+  if (s.length < 2) return '';
+  const v = s.map(e => e[k]), lo = Math.min(...v), hi = Math.max(...v), t = Math.max(C.daysBetween(s[0].date, s[s.length - 1].date), 1);
+  const p = s.map(e => `${(C.daysBetween(s[0].date, e.date) / t * 100).toFixed(1)} ${(6 + (hi - e[k]) / (hi - lo || 1) * 40).toFixed(1)}`).join('L');
+  return `<svg class="spark" viewBox="0 0 100 64" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="sg" x2="0" y2="1"><stop stop-color="#8fc2fb" stop-opacity=".75"/><stop offset="1" stop-color="#cfe5ff" stop-opacity=".25"/></linearGradient></defs><path d="M${p}V64H0Z" fill="url(#sg)"/><path d="M${p}" fill="none" stroke="#1b86f7" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg>`;
+}
+const TILE_ICON = {
+  heart: ['#dcf6e8', '<path d="M12 20.500S3.5 15.3 3.5 9.300A4.6 4.6 0 0 1 12 6.900a4.6 4.6 0 0 1 8.5 2.400c0 6-8.5 11.2-8.5 11.200z" fill="#2fbf78"/>'],
+  flame: ['#fde8e6', '<path d="M12.5 2.500c.6 3.8 5.9 6 5.9 11.700a6.4 6.4 0 0 1-12.8 0c0-2.7 1.4-4.5 2.8-5.9.2 1.6.8 2.5 1.7 3 .1-3.5.6-6.4 2.4-8.800z" fill="#ee4b43"/><path d="M12 13.500c1.6 1.5 2.3 2.6 2.3 3.900a2.3 2.3 0 0 1-4.6 0c0-1.3.8-2.5 2.3-3.900z" fill="#fde8e6"/>'],
+  bolt: ['#dcebfd', '<path d="M13.5 2.500L5 13.500h5.500L9.5 21.500l9-11.500H13z" fill="#1b86f7"/>'],
+  bell: ['#d9f6f0', '<path d="M2.5 10v4M5.5 7v10M18.5 7v10M21.5 10v4M6 12h12" stroke="#18a88c" stroke-width="3" stroke-linecap="round"/>'],
+};
+const tile = (icon, name, value, note, cls = 'mute') => `<div class="card tile"><h2>${name}</h2><div class="ic" style="background:${TILE_ICON[icon][0]}">${svg24(TILE_ICON[icon][1])}</div><p class="big">${value}</p><p class="st ${cls}">${note}</p></div>`;
+const fbItem = f => `<li class="${f.tone}">${ICON[f.tone]}<div><span class="tag">${TAG[f.tone]}</span><h3>${esc(f.title)}</h3><p>${esc(f.text).replace(/(\d) (%|kg|cm)/g, '$1\u00a0$2')}</p></div></li>`;
+
+function resumen() {
+  const r = rows(), p = db.profile; if (!r.length) return empty('Composición corporal');
+  const last = r[r.length - 1], adult = C.ageAt(p, last.date) >= 18;
+  const f = C.latest(r, 'fat'), w = C.latest(r, 'weight'), l = C.latest(r, 'lean'), en = C.energy(p, r), ind = C.indicators(p, r), fb = C.feedback(p, r);
+  const range = f && C.fatRange(p, f.date), fl = f && C.LEVELS.fat(f.fat, range), bl = w && C.LEVELS.bmi(w.bmi);
+  view.innerHTML = head('Composición corporal', C.dateText(last.date, true)) + `<div class="in">
+    <div class="hero"><div>${figure(f ? f.fat : null)}${f ? '<p class="key"><span><i style="background:#2f70ee"></i>Masa magra</span><span><i style="background:var(--teal)"></i>Grasa</span></p>' : ''}</div>
+      <div class="card fat"><h2>Grasa corporal</h2>${f ? `<p class="big">${fmt(f.fat)}<small> %</small></p>${adult ? `<p class="st ${fl[1]}">${fl[0]}</p>` : ''}${spark(C.series(r, 'fat'), 'fat')}<p class="st mute">${isNum(p.goalFat) ? `Objetivo: ${fmt(p.goalFat)} %` : adult ? `Rango sano: ${range[0]} a ${range[1]} %` : ''}</p>`
+        : '<p class="mute small" style="margin:8px 0 12px">Aún sin medir.</p><a class="btn" href="#guia">Cómo medirla</a>'}</div></div>
+    <div class="tiles">${w ? tile('heart', adult ? 'IMC' : 'Peso', adult ? fmt(w.bmi) : fmt(w.weight), adult ? bl[0] : 'kg', adult ? bl[1] : 'mute') : tile('heart', 'IMC', '–', 'Falta el peso')}
+      ${tile('flame', 'Metabolismo basal', en ? en.bmr.toLocaleString('es-ES', { useGrouping: 'always' }) : '–', 'kcal al día')}
+      ${tile('bolt', 'Calorías para mantenerte', en ? en.day.toLocaleString('es-ES', { useGrouping: 'always' }) : '–', 'kcal al día')}
+      ${tile('bell', 'Masa magra', l ? fmt(l.lean) : '–', l ? 'kg' : 'Falta la grasa')}</div>
+    <div class="two">${ind.length ? `<section><h2>Indicadores de salud</h2><ul class="ind">${ind.map(i => `<li><div><b>${i.value}</b><span>${i.name}</span></div><p class="st ${i.tone}">${i.status}</p><div class="track"><i style="left:${i.zone[0]}%;width:${i.zone[1] - i.zone[0]}%"></i><u style="width:${i.pos}%"></u></div></li>`).join('')}</ul></section>` : ''}
+    ${fb.length ? `<section><h2>Lo más importante</h2><ul class="fb">${fb.slice(0, 2).map(fbItem).join('')}</ul><div class="row" style="margin-top:18px"><a class="btn main" href="#compartir">Pedir valoración</a><a class="btn" href="#analisis">Ver análisis</a></div></section>` : ''}</div></div>`;
+}
+
+function analisis() {
+  const r = rows(); if (!r.length) return empty('Análisis');
+  const have = METRICS.filter(([k]) => C.series(r, k).length);
+  if (!have.length) metric = null; else if (!have.some(m => m[0] === metric)) metric = have[0][0];
+  view.innerHTML = head('Análisis', esc(C.headline(db.profile, r))) + `<div class="in">
+    ${metric ? `<section>${chips('metric', have, metric)}<svg class="tape" id="tape" role="img"></svg></section>` : ''}
+    <div class="two">${metric ? '<section><h2 id="ptitle"></h2><div class="plot" id="plot"></div></section>' : ''}
+    <section><h2>Qué dicen tus datos</h2><ul class="fb">${C.feedback(db.profile, r).map(fbItem).join('')}</ul></section></div></div>`;
+  draw();
+}
+
+function historial() {
+  const r = rows(); if (!r.length) return empty('Historial');
+  view.innerHTML = head('Historial', `${r.length} ${r.length === 1 ? 'medición' : 'mediciones'}`) + `<div class="in"><section><ul class="log">${r.slice().reverse().map(e => `<li><div><b>${C.dateText(e.date, true)}</b><span>${[
+      isNum(e.weight) && `${fmt(e.weight)} kg`, e.fat !== null && `${fmt(e.fat)} % de grasa (${{ pinza: 'pinza', cinta: 'cinta', bascula: 'báscula' }[e.fatMethod]})`,
+      ...C.TAPE.map(([k, n]) => isNum(e[k]) && `${n.toLowerCase()} ${fmt(e[k])} cm`)].filter(Boolean).join(' · ')}</span>${e.note ? `<span>«${esc(e.note)}»</span>` : ''}</div>
+      <div><button data-edit="${e.id}">Editar</button><button data-del="${e.id}">Borrar</button></div></li>`).join('')}</ul></section></div>`;
+}
+
+function draw() {
+  if (!$('#tape') || !metric) return;
+  const [, name, unit] = METRICS.find(m => m[0] === metric), s = C.series(rows(), metric), goal = goalOf(metric);
+  drawTape($('#tape'), s, goal, name, unit);
+  $('#ptitle').textContent = `${name}, ${unit === '%' ? 'en %' : 'en ' + unit}`;
+  drawPlot($('#plot'), s, goal, unit);
+}
+
+// La cinta: dónde empezaste, dónde estás y adónde vas
+function drawTape(svg, s, goal, name, unit) {
+  const W = svg.clientWidth, k = metric, a = s[0][k], b = s[s.length - 1][k];
+  const vals = [a, b, ...(isNum(goal) ? [goal] : [])];
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  const range = Math.max(hi - lo, 4), step = [1, 2, 5, 10, 20].find(x => range * 1.5 / x <= Math.max(4, W / 75)) || 50;
+  const mid = (lo + hi) / 2; lo = mid - range * .75; hi = mid + range * .75;
+  const x = v => (v - lo) / (hi - lo) * W, minor = step / (step === 2 ? 4 : 5);
+  let o = `<rect y="52" width="${W}" height="52" rx="12" fill="#dcebfd"/>`;
+  for (let i = Math.ceil(lo / minor); i * minor <= hi; i++) {
+    const v = i * minor, big = Math.abs(v / step - Math.round(v / step)) < 1e-6;
+    o += `<path d="M${x(v)} 52v${big ? 20 : 11}" stroke="#6f9bd4" stroke-width="${big ? 2 : 1.2}"/>`;
+    if (big && x(v) > 14 && x(v) < W - 14) o += `<text class="n" x="${x(v)}" y="95" text-anchor="middle">${fmt(v)}</text>`;
+  }
+  const clampX = (v, half) => Math.min(Math.max(x(v), half), W - half);
+  const below = [];
+  if (s.length > 1 && Math.abs(a - b) > 0.05) below.push([a, `Inicio ${fmt(a)}`]);
+  if (isNum(goal)) below.push([goal, `Objetivo ${fmt(goal)}`]);
+  const near = below.length === 2 && Math.abs(clampX(a, 45) - clampX(goal, 55)) < 116;
+  below.forEach(([v, t], i) => {
+    const y = 126 + (near && i ? 20 : 0);
+    o += `<path d="M${x(v)} 52V${y - 14}" stroke="var(--ink)" stroke-width="2" stroke-dasharray="${i || below.length === 1 && isNum(goal) ? '5 4' : ''}"/><text x="${clampX(v, 52)}" y="${y}" text-anchor="middle">${t}</text>`;
+  });
+  o += `<path d="M${x(b)} 38V104" stroke="var(--blue)" stroke-width="5" stroke-linecap="round"/><text class="now" x="${clampX(b, 74)}" y="30" text-anchor="middle">Hoy ${fmt(b)} ${unit}</text>`;
+  svg.innerHTML = o;
+  svg.setAttribute('aria-label', `${name}: ahora ${fmt(b)} ${unit}, al empezar ${fmt(a)}${isNum(goal) ? `, objetivo ${fmt(goal)}` : ''}`);
+}
+
+function drawPlot(box, s, goal, unit) {
+  if (s.length < 2) { box.innerHTML = '<p class="mute">Aquí verás la gráfica cuando tengas dos mediciones.</p>'; return; }
+  box.innerHTML = '<svg role="img" aria-label="Evolución. Los valores están en el historial."></svg><div class="tip" hidden></div>';
+  const svg = $('svg', box), tip = $('.tip', box), W = svg.clientWidth, H = 240, k = metric, L = 40, R = 48, T = 22, B = 30;
+  const vs = s.map(e => e[k]).concat(isNum(goal) ? [goal] : []);
+  let lo = Math.min(...vs), hi = Math.max(...vs); const pad = Math.max((hi - lo) * .15, .5); lo -= pad; hi += pad;
+  const span = Math.max(C.daysBetween(s[0].date, s[s.length - 1].date), 1);
+  const x = e => L + C.daysBetween(s[0].date, e.date) / span * (W - L - R), y = v => T + (hi - v) / (hi - lo) * (H - T - B);
+  const step = [.5, 1, 2, 5, 10, 20, 50].find(q => (hi - lo) / q <= 5) || 100;
+  let o = '';
+  for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) o += `<path d="M${L} ${y(v)}H${W - R}" stroke="var(--rule)"/><text x="${L - 8}" y="${y(v) + 5}" text-anchor="end">${fmt(v)}</text>`;
+  if (isNum(goal)) o += `<path d="M${L} ${y(goal)}H${W - R}" stroke="var(--mute)" stroke-width="1.5" stroke-dasharray="6 5"/><text x="${L + 4}" y="${y(goal) - 6}">Objetivo</text>`;
+  o += `<defs><linearGradient id="pg" x2="0" y2="1"><stop stop-color="#8fc2fb" stop-opacity=".6"/><stop offset="1" stop-color="#cfe5ff" stop-opacity=".1"/></linearGradient></defs><path d="M${s.map(e => `${x(e)} ${y(e[k])}`).join('L')}V${H - B}H${L}Z" fill="url(#pg)"/>`;
+  o += `<path d="M${s.map(e => `${x(e)} ${y(e[k])}`).join('L')}" fill="none" stroke="var(--blue)" stroke-width="2" stroke-linejoin="round"/>`;
+  s.forEach((e, i) => o += `<circle cx="${x(e)}" cy="${y(e[k])}" r="${i === s.length - 1 ? 6 : 4}" fill="var(--blue)" stroke="var(--bg)" stroke-width="2"/>`);
+  const z = s[s.length - 1];
+  o += `<text class="end" x="${x(z) + 10}" y="${y(z[k]) + 6}">${fmt(z[k])}</text><text x="${L}" y="${H - 6}">${C.dateText(s[0].date)}</text><text x="${W - R}" y="${H - 6}" text-anchor="end">${C.dateText(z.date)}</text><path class="cur" d="" stroke="var(--mute)"/>`;
+  svg.innerHTML = o;
+  svg.onpointermove = svg.onpointerdown = ev => {
+    const px = ev.clientX - svg.getBoundingClientRect().left;
+    const e = s.reduce((m, q) => Math.abs(x(q) - px) < Math.abs(x(m) - px) ? q : m);
+    tip.hidden = false; tip.innerHTML = `<b>${fmt(e[k])} ${unit}</b> ${C.dateText(e.date)}`;
+    tip.style.left = Math.min(Math.max(x(e), 70), W - 70) + 'px';
+    $('.cur', svg).setAttribute('d', `M${x(e)} ${T}V${H - B}`);
+  };
+  svg.onpointerleave = () => { tip.hidden = true; $('.cur', svg).setAttribute('d', ''); };
+}
+
+// ---------- Medir ----------
+let editing = null, method = null, dateTouched = false;
+const FOLD_HELP = {
+  pecho: 'Pliegue en diagonal, a medio camino entre la axila y el pezón.',
+  abdomen: 'Pliegue vertical, 2 cm a la derecha del ombligo.',
+  muslo: 'Pliegue vertical, por delante, a medio camino entre la ingle y la rodilla.',
+  triceps: 'Pliegue vertical, por detrás del brazo, a medio camino entre hombro y codo.',
+  suprailiaco: 'Pliegue en diagonal, justo encima del hueso de la cadera, hacia el costado.',
+};
+const LIMITS = { weight: [30, 300], neck: [20, 70], chest: [50, 200], waist: [40, 220], hip: [50, 220], arm: [12, 80], thigh: [25, 120], calf: [15, 80], fatManual: [3, 65] };
+
+function medir() {
+  const p = db.profile, r = rows(), prev = r[r.length - 1];
+  let d = editing ? db.entries.find(e => e.id === editing) : null, vals = {};
+  if (d) {
+    for (const k in LIMITS) vals[k] = show(d[k]);
+    for (const s in d.folds || {}) d.folds[s].forEach((v, i) => vals[`${s}_${i}`] = show(v));
+    vals.date = d.date; vals.note = d.note || ''; method = d.fatMethod || 'pinza'; dateTouched = true;
+  } else {
+    if (!demo) try { vals = JSON.parse(localStorage.getItem(DRAFT)) || {}; } catch {}
+    method = vals.method || (prev && prev.fatMethod) || 'pinza'; dateTouched = !!vals.date;
+  }
+  const hint = k => !editing && prev && isNum(prev[k]) ? 'antes ' + fmt(prev[k]) : '';
+  const num = (k, n, u) => field(k, n, u, vals[k], hint(k));
+  view.innerHTML = head(editing ? 'Corregir medición' : 'Nueva medición', editing ? C.dateText(d.date, true) : '', editing ? '' : 'Por la mañana, en ayunas y después de ir al baño. Rellena solo lo que midas hoy.') +
+  `<form class="in" id="form" novalidate>
+    <section><div class="grid">${num('weight', 'Peso', 'kg')}<div class="f"><label for="date">Fecha</label><input type="date" id="date" value="${vals.date || C.today()}" max="${C.today()}"></div></div></section>
+    <section><h2>Grasa corporal</h2>${chips('method', [['pinza', 'Con pinza'], ['cinta', 'Con cinta'], ['bascula', 'Con báscula']], method)}<div id="fatbox"></div>
+      <div class="result" id="fatres" aria-live="polite"></div></section>
+    <section><h2>Contornos con cinta</h2><div class="grid">${C.TAPE.map(([k, n]) => num(k, n, 'cm')).join('')}</div><p class="small" style="margin-top:14px"><a href="#guia">Dónde poner la cinta</a></p></section>
+    <section><div class="f"><label for="note">Nota</label><textarea id="note" rows="2" placeholder="Cómo has dormido, comido o entrenado estos días">${esc(vals.note)}</textarea></div>
+      <div class="row" style="margin-top:20px"><button class="btn main" type="submit">${editing ? 'Guardar cambios' : 'Guardar medición'}</button>${editing ? '<button class="btn" type="button" data-cancel>Cancelar</button>' : ''}</div></section></form>`;
+  fatBox(vals);
+}
+function fatBox(vals = {}) {
+  const p = db.profile, b = $('#fatbox');
+  if (method === 'pinza') b.innerHTML = `<p style="margin:16px 0">Pellizca en los tres puntos, siempre en tu lado derecho. Haz tres tomas de cada uno y la app calcula la media. <a href="#guia">Ver cómo se usa la pinza</a></p>` +
+    C.SITES[p.sex].map(s => `<fieldset class="fold"><legend>${C.SITE_NAME[s]}</legend><p>${FOLD_HELP[s]}</p><div class="takes">${[0, 1, 2].map(i =>
+      `<div class="box"><input id="${s}_${i}" aria-label="${C.SITE_NAME[s]}, toma ${i + 1}, en milímetros" placeholder="${i + 1}ª" inputmode="decimal" autocomplete="off" value="${esc(vals[`${s}_${i}`])}"><span>mm</span></div>`).join('')}</div></fieldset>`).join('');
+  else if (method === 'cinta') b.innerHTML = `<p style="margin:16px 0 0">Se calcula con ${p.sex === 'hombre' ? 'el cuello y la cintura' : 'el cuello, la cintura y la cadera'} que pongas abajo, en contornos, y con tu altura.</p>`;
+  else b.innerHTML = `<div class="grid" style="margin-top:16px">${field('fatManual', 'Grasa que marca', '%', vals.fatManual)}</div><p class="small mute" style="margin-top:12px">Las básculas cambian mucho con el agua que has bebido. Mídete siempre en las mismas condiciones.</p>`;
+  fatLive();
+}
+function readForm() {
+  const e = { fatMethod: method, folds: {} };
+  for (const k in LIMITS) { const i = document.getElementById(k); e[k] = i ? parse(i.value) : null; }
+  if (method === 'pinza') for (const s of C.SITES[db.profile.sex]) e.folds[s] = [0, 1, 2].map(i => parse($(`#${s}_${i}`).value));
+  e.date = dateTouched && $('#date').value || C.today(); e.note = $('#note').value.trim();
+  return e;
+}
+function fatLive() {
+  const e = readForm(), [r] = C.derive(db.profile, [{ ...e, id: 0 }]), box = $('#fatres');
+  if (r.fat !== null) {
+    const wide = Object.entries(e.folds).filter(([, a]) => { const v = a.filter(isNum); return v.length > 1 && Math.max(...v) - Math.min(...v) > Math.max(2, C.mean(v) * .1); }).map(([s]) => C.SITE_NAME[s].toLowerCase());
+    box.innerHTML = `<b>${fmt(r.fat)} %</b><span>${r.lean !== null ? `${fmt(r.fatKg)} kg de grasa y ${fmt(r.lean)} kg de masa magra` : 'Pon el peso para saber cuántos kilos son'}${wide.length ? `. Las tomas de ${wide.join(' y ')} salen muy distintas: repítelas.` : ''}</span>`;
+  } else {
+    const missing = method === 'pinza' ? C.SITES[db.profile.sex].filter(s => C.mean(e.folds[s]) === null).map(s => C.SITE_NAME[s].toLowerCase())
+      : method === 'cinta' ? (db.profile.sex === 'hombre' ? ['neck', 'waist'] : ['neck', 'waist', 'hip']).filter(k => !isNum(e[k])).map(k => C.TAPE.find(t => t[0] === k)[1].toLowerCase()) : ['el dato de la báscula'];
+    box.innerHTML = `<span>${missing.length ? `Para calcular la grasa falta: ${missing.join(', ')}` : 'Con estos números no sale un resultado válido. Revísalos.'}</span>`;
+  }
+}
+function saveDraft() {
+  if (editing || demo) return;
+  const d = { method, note: $('#note').value }; if (dateTouched) d.date = $('#date').value;
+  document.querySelectorAll('#form input[inputmode]').forEach(i => { if (i.value) d[i.id] = i.value; });
+  try { localStorage.setItem(DRAFT, JSON.stringify(d)); } catch {}
+}
+function submitEntry() {
+  clearErr();
+  const e = readForm(), errs = [];
+  for (const [k, [a, b]] of Object.entries(LIMITS)) if (e[k] !== null && !(e[k] >= a && e[k] <= b)) errs.push(setErr(k, `Escribe un número entre ${a} y ${b}.`));
+  for (const [s, a] of Object.entries(e.folds)) a.forEach((v, i) => { if (v !== null && !(v >= 1 && v <= 80) && !errs.some(x => x.startsWith(s))) errs.push(setErr(`${s}_${i}`, 'El pliegue va en milímetros, entre 1 y 80.')); });
+  if (e.date > C.today()) errs.push(setErr('date', 'La fecha no puede ser futura.'));
+  if (errs.length) { const f = document.getElementById(errs[0]); f.focus(); f.scrollIntoView({ block: 'center' }); return; }
+  const some = Object.keys(LIMITS).some(k => isNum(e[k])) || Object.values(e.folds).flat().some(isNum);
+  if (!some) { toast('Escribe al menos una medida.'); $('#weight').focus(); return; }
+  if (editing) db.entries = db.entries.map(x => x.id === editing ? { ...e, id: editing } : x);
+  else db.entries.push({ ...e, id: Date.now() });
+  if (!save()) return;
+  if (!editing && !demo) try { localStorage.removeItem(DRAFT); } catch {}
+  navigator.storage?.persist?.().catch(() => {});
+  editing = null; go('resumen'); toast('Medición guardada.');
+}
+
+// ---------- Guía ----------
+const HALF = '<path d="M88 66C78 76 62 77 52 85C49 100 58 120 62 138C66 156 68 172 66 188C63 202 61 214 61 230L101 244V66Z"/><path d="M54 84C42 86 36 98 35 114C34 134 32 150 28 168C25 186 21 204 18 220C16 231 24 238 30 230C34 222 37 206 42 190C47 174 52 156 55 138C59 122 62 104 54 84Z"/><path d="M61 222C57 248 60 280 66 312C65 330 62 350 66 374C69 392 72 404 72 416C66 424 60 430 62 434H84C86 424 84 412 84 400C88 378 92 352 88 328C90 300 97 270 101 240Z"/>';
+// Líneas de músculo de medio cuerpo; la otra mitad es un reflejo
+const MUSCLE = '<path d="M97 79C84 83 72 83 58 91M100 86V120M98 117C87 126 70 122 60 107M100 126V214M98 139H85M98 157H84M98 175H86M83 126C79 150 82 182 92 208M64 190C74 210 86 224 98 231M56 92C49 102 45 116 51 130M41 128C46 144 43 158 36 170M33 176C32 192 28 204 24 214M69 244C64 280 72 304 82 318M93 250C92 280 88 302 80 316M71 326C75 334 83 334 87 326M69 344C66 362 74 386 79 402M84 344C85 360 82 380 80 396M92 60L98 78"/>';
+const BODY = `<defs><linearGradient id="skin" x1="0" x2="1"><stop stop-color="#7fb2ee"/><stop offset=".45" stop-color="#4f86cd"/><stop offset="1" stop-color="#2c5fa8"/></linearGradient><g id="man"><ellipse cx="100" cy="34" rx="18" ry="23"/><path d="M89 48L88 74H112L111 48Z"/>${HALF}<g transform="translate(200 0) scale(-1 1)">${HALF}</g></g><g id="mus" fill="none" stroke="#e4f1ff" stroke-width="1.7" stroke-linecap="round">${MUSCLE}</g><mask id="mm"><use href="#man" fill="#fff"/></mask></defs><g mask="url(#mm)"><rect width="200" height="440" fill="url(#skin)"/><g opacity=".62"><use href="#mus"/><use href="#mus" transform="translate(200 0) scale(-1 1)"/></g></g>`;
+// Puntos de pinza: x, y y ángulo del pliegue. El lado derecho del cuerpo queda a la izquierda del dibujo.
+const PTS = { pecho: [70, 102, 40], abdomen: [86, 180, 90], muslo: [77, 272, 90], triceps: [44, 126, 95], suprailiaco: [70, 196, 35] };
+const BANDS = { neck: [88, 112, 60], chest: [58, 142, 112], waist: [66, 134, 178], hip: [61, 139, 216], arm: [35, 60, 122], thigh: [61, 97, 256], calf: [64, 89, 352] };
+const TAPE_HELP = {
+  neck: 'Justo debajo de la nuez, con la cinta recta y sin apretar.', chest: 'A la altura de los pezones, al soltar el aire con normalidad.',
+  waist: 'A la altura del ombligo, de pie, sin meter tripa y al soltar el aire.', hip: 'Por la parte más ancha del culo, con los pies juntos.',
+  arm: 'A medio camino entre hombro y codo, con el brazo relajado y colgando.', thigh: 'A medio camino entre la ingle y la rodilla, con el peso repartido en los dos pies.',
+  calf: 'Por la parte más ancha, de pie.',
+};
+let gMode = 'pinza', gPt = null;
+function guia() {
+  const p = db.profile, sites = C.SITES[p.sex], tape = C.TAPE.map(t => t[0]), list = gMode === 'pinza' ? sites : tape;
+  if (!list.includes(gPt)) gPt = list[0];
+  const name = k => gMode === 'pinza' ? C.SITE_NAME[k] : C.TAPE.find(t => t[0] === k)[1];
+  const marks = gMode === 'pinza'
+    ? sites.map((k, i) => { const [x, y, a] = PTS[k], on = k === gPt; return `<g class="pt" data-pt="${k}"><circle cx="${x}" cy="${y}" r="22" fill="transparent"/><path d="M${x - 14} ${y}h28" transform="rotate(${a} ${x} ${y})" stroke="var(--red)" stroke-width="4" stroke-linecap="round"/><circle cx="${x}" cy="${y}" r="${on ? 11 : 8}" fill="${on ? '#d92d3a' : '#14244b'}"/><text x="${x}" y="${y + 5}">${i + 1}</text></g>`; }).join('')
+    : tape.map(k => { const [a, b, y] = BANDS[k], on = k === gPt; const d = `M${a - 2} ${y}Q${(a + b) / 2} ${y + 9} ${b + 2} ${y}`; return `<g class="pt" data-pt="${k}"><path d="${d}" fill="none" stroke="transparent" stroke-width="26"/><path d="${d}" fill="none" stroke="#14244b" stroke-width="${on ? 13 : 9}"/><path d="${d}" fill="none" stroke="${on ? '#d92d3a' : '#fff'}" stroke-width="${on ? 10 : 6}"/></g>`; }).join('');
+  view.innerHTML = head('Cómo medirte', 'Toca un punto del cuerpo') +
+  `<div class="in"><div class="row center">${chips('gmode', [['pinza', 'Pinza de grasa'], ['cinta', 'Cinta métrica']], gMode)}</div><section class="two bodymap"><svg class="body-fig" viewBox="0 0 200 440" role="img" aria-label="Cuerpo de frente con los puntos de medida">${BODY}${marks}</svg>
+    <div>${chips('pt', list.map((k, i) => [k, gMode === 'pinza' ? `${i + 1}. ${name(k)}` : name(k)]), gPt)}
+      <div class="how" style="margin-top:16px" aria-live="polite"><h3>${name(gPt)}</h3><p style="margin-top:6px">${gMode === 'pinza' ? FOLD_HELP[gPt] : TAPE_HELP[gPt]}</p></div>
+      <p class="small mute" style="margin-top:14px">${gMode === 'pinza' ? 'La raya roja marca la dirección del pliegue. El dibujo te mira de frente: tu lado derecho es el que ves a la izquierda.' : 'La cinta va horizontal y pegada a la piel, sin hundirla.'}</p></div></section>` +
+  (gMode === 'pinza' ? `<section class="two"><div><h2>Usar la pinza paso a paso</h2><ol class="steps">${[
+      ['Prepárate', 'Piel seca, sin crema y antes de entrenar. De pie y con el músculo relajado.'],
+      ['Pellizca', 'Con el pulgar y el índice de la mano izquierda, coge piel y grasa y sepárala del músculo. Si al tensar el músculo se te escapa, estabas cogiendo músculo: repite.'],
+      ['Pon la pinza', 'Colócala 1 cm por debajo de tus dedos, recta respecto a la piel y a media altura del pliegue. No sueltes los dedos.'],
+      ['Lee los milímetros', 'Suelta el gatillo del todo y lee a los 2 segundos. En las pinzas de plástico, aprieta hasta el clic o hasta que coincidan las flechas.'],
+      ['Repite tres veces', 'Haz una ronda por los tres puntos y vuelve a empezar, en vez de repetir seguido en el mismo sitio. Si dos tomas se separan más de 2 mm, haz otra.'],
+      ['Apunta los números', 'Escríbelos en Medir. La app saca la media y calcula el porcentaje con tu edad.'],
+    ].map(([a, b]) => `<li><div><b>${a}</b>${b}</div></li>`).join('')}</ol></div>
+    <div><h2>Qué estás cogiendo</h2><svg class="pinch" viewBox="0 0 420 300" role="img" aria-label="Corte del pliegue: la pinza abraza dos capas de piel y grasa, sin músculo">
+      <rect x="0" y="236" width="420" height="50" fill="#2461bd"/><path d="M0 246H420M0 260H420M0 274H420" stroke="#000" opacity=".15" stroke-width="2"/>
+      <path d="M0 236V196H120C158 196 160 172 160 130C160 76 176 60 200 60C224 60 240 76 240 130C240 172 242 196 280 196H420V236Z" fill="#8fe3d0"/>
+      <path d="M0 194H120C158 194 160 172 160 130C160 76 176 60 200 60C224 60 240 76 240 130C240 172 242 194 280 194H420" fill="none" stroke="#c98f6b" stroke-width="8"/>
+      <path d="M20 96C60 88 100 98 154 130" fill="none" stroke="var(--ink)" stroke-width="13" stroke-linecap="round"/><path d="M380 96C340 88 300 98 246 130" fill="none" stroke="var(--ink)" stroke-width="13" stroke-linecap="round"/>
+      <path d="M160 30H240M160 22V38M240 22V38" stroke="var(--red)" stroke-width="3"/><text x="200" y="16" text-anchor="middle">Lo que lees, en mm</text>
+      <text x="8" y="78">Pinza</text><text x="10" y="221" >Grasa</text><text x="10" y="267" style="fill:#fff">Músculo, fuera del pliegue</text></svg>
+      <h2 style="margin-top:28px">Hasta dónde fiarte</h2><p>Bien hecho, el resultado puede desviarse unos 3 o 4 puntos del valor real. Lo útil es la tendencia: mismo método, misma persona midiendo y misma hora. Con medirte cada dos semanas basta.</p>
+      <p>Si alguien puede hacerte la medida, mejor: en el tríceps y el costado es difícil llegar solo sin tensar el músculo.</p></div></section>`
+  : `<section class="two"><div><h2>Para que los números sirvan</h2><p>Mídete siempre a la misma hora, sin ropa en la zona y antes de entrenar. Haz dos medidas de cada sitio y apunta la media.</p></div><div><h2>Grasa solo con la cinta</h2><p>Si un día no tienes la pinza, la app puede estimar la grasa con ${p.sex === 'hombre' ? 'cuello y cintura' : 'cuello, cintura y cadera'}. No mezcles los dos métodos: dan números distintos.</p></div></section>`) + '</div>';
+}
+
+// ---------- Compartir ----------
+let ask = 'general', own = '';
+const text = () => C.report(db.profile, rows(), ask, own);
+function compartir() {
+  if (!db.entries.length) return empty('Compartir');
+  const can = !!navigator.share;
+  view.innerHTML = head('Compartir', 'Valoración con Gemini', 'Se envía un informe con tus medidas, tu grasa y tu pregunta. Gratis, sin claves ni API.') +
+  `<div class="in"><div class="two"><section><h2>Qué quieres preguntarle</h2>${chips('ask', Object.entries(C.ASKS).map(([k, v]) => [k, v[0]]), ask)}
+      <div class="f" style="margin:18px 0 22px"><label for="own">Algo más (opcional)</label><textarea id="own" rows="2" placeholder="Por ejemplo: me duele la rodilla, ¿qué ejercicios evito?">${esc(own)}</textarea></div>
+      <button class="btn main wide" data-share>${can ? 'Compartir' : 'Copiar informe'}</button>
+      <div class="row" style="margin-top:12px">${can ? '<button class="btn" data-copy>Copiar texto</button>' : ''}<a class="btn" href="https://gemini.google.com/app" target="_blank" rel="noopener">Abrir Gemini</a></div></section>
+    <section><h2>Qué hacer</h2><ol class="steps">${(can ? [
+      ['Pulsa Compartir', 'Se abre el menú de compartir de tu móvil.'], ['Elige Gemini', 'Recibe el informe como un archivo de texto con tu pregunta dentro.'],
+      ['Escribe «Lee el archivo y responde»', 'Envíalo y tendrás tu valoración.'], ['Si no sale Gemini', 'Usa Copiar texto, abre Gemini y pega.']]
+    : [['Pulsa Copiar informe', 'Este navegador no tiene menú de compartir.'], ['Abre Gemini', 'Con el botón de al lado o en tu móvil.'], ['Pega y envía', 'La pregunta ya va incluida.']]
+    ).map(([a, b]) => `<li><div><b>${a}</b>${b}</div></li>`).join('')}</ol></section></div>
+  <section><details open><summary>Ver lo que se envía</summary><pre id="rep"></pre></details>
+    <p class="small mute" style="margin-top:14px">El informe no lleva tu nombre. Al enviarlo, Google lo trata según la privacidad de tu cuenta de Gemini. Es orientación, no consejo médico.</p></section></div>`;
+  $('#rep').textContent = text();
+}
+async function copy() {
+  const t = text();
+  try { await navigator.clipboard.writeText(t); }
+  catch {
+    const a = document.createElement('textarea'); a.value = t; a.style.cssText = 'position:fixed;opacity:0'; document.body.append(a); a.select();
+    const ok = document.execCommand('copy'); a.remove();
+    if (!ok) return toast('No se ha podido copiar. Selecciona el texto de abajo y cópialo a mano.');
+  }
+  toast('Informe copiado. Pégalo en Gemini.');
+}
+async function share() {
+  if (!navigator.share) return copy();
+  // Gemini acepta archivos en el menú de compartir; donde no se pueda, va como texto
+  const file = new File([text()], 'mi-progreso.txt', { type: 'text/plain' });
+  const data = navigator.canShare?.({ files: [file] }) ? { files: [file] } : { text: text() };
+  try { await navigator.share(data); }
+  catch (e) { if (e.name !== 'AbortError') toast('No se ha podido abrir el menú.', 'Copiar texto', copy); }
+}
+
+// ---------- Perfil ----------
+let sex = null, goal = null;
+function perfil() {
+  const p = db.profile, first = !p; sex = p ? p.sex : sex; goal = p ? p.goal : goal || 'perder';
+  view.innerHTML = head(first ? 'Mis medidas' : 'Tu perfil', first ? 'Tu progreso' : '', first ? 'Apunta tus medidas, mira tu progreso y pide una valoración a Gemini. Todo se guarda solo en este dispositivo.' : '') + (first ? '<div class="row center" style="margin-bottom:16px"><button class="btn" data-demo>Verla con datos de ejemplo</button></div>' : '') +
+  `<form class="in" id="pform" novalidate><section><h2>${first ? 'Empieza por aquí' : 'Tus datos'}</h2>
+    <div class="f" id="sexf" style="margin-bottom:18px"><label>Sexo, para la fórmula de la grasa</label>${chips('sex', [['hombre', 'Hombre'], ['mujer', 'Mujer']], sex)}</div>
+    <div class="grid">${field('birth', 'Año de nacimiento', '', show(p?.birth))}${field('height', 'Altura', 'cm', show(p?.height))}${field('train', 'Entrenos por semana', 'días', show(p?.train))}</div></section>
+    <section><h2>Tu objetivo</h2>${chips('goal', [['perder', 'Perder grasa'], ['ganar', 'Ganar músculo'], ['recomponer', 'Las dos cosas'], ['mantener', 'Mantenerme']], goal)}
+    <div class="grid" style="margin-top:18px">${field('goalWeight', 'Peso objetivo', 'kg', show(p?.goalWeight), 'opcional')}${field('goalFat', 'Grasa objetivo', '%', show(p?.goalFat), 'opcional')}</div>
+    <div class="f" style="margin-top:18px"><label for="about">Algo que Gemini deba saber</label><textarea id="about" rows="2" placeholder="Lesiones, alergias, horarios, tipo de entreno">${esc(p?.about)}</textarea></div>
+    <div style="margin-top:22px"><button class="btn main" type="submit">${first ? 'Empezar' : 'Guardar perfil'}</button></div></section></form>` +
+  `<div class="in" style="margin-top:14px"><section class="two"><div><h2>Copia de seguridad</h2><p>Tus datos están solo en este dispositivo. Si borras los datos del navegador, se pierden. Guarda una copia de vez en cuando.</p>
+      <div class="row">${first || demo ? '' : '<button class="btn" data-export>Guardar copia</button>'}<label class="btn" for="imp" style="cursor:pointer">Recuperar copia</label><input type="file" id="imp" accept=".json,application/json" hidden></div></div>
+    <div><h2>Tenerla como app</h2><p>En Android, abre el menú de Chrome y toca «Añadir a pantalla de inicio». En iPhone, toca Compartir en Safari y luego «Añadir a pantalla de inicio». En iPhone hazlo antes de apuntar nada: la app instalada guarda sus datos aparte.</p></div></section></div>`;
+}
+function submitProfile() {
+  clearErr();
+  const v = {}, errs = [], y = new Date().getFullYear();
+  for (const [k, a, b, req] of [['birth', y - 100, y - 14, 1], ['height', 120, 230, 1], ['train', 0, 14], ['goalWeight', 30, 300], ['goalFat', 3, 60]]) {
+    v[k] = parse(document.getElementById(k).value);
+    if (v[k] === null ? req : !(v[k] >= a && v[k] <= b)) errs.push(setErr(k, `Escribe un número entre ${a} y ${b}.`));
+  }
+  if (!errs.length && v.goalWeight && v.goalWeight / (v.height / 100) ** 2 < 18.5) errs.push(setErr('goalWeight', `Para tu altura, menos de ${fmt(Math.ceil(18.5 * (v.height / 100) ** 2))} kg es bajo peso. Pon un objetivo más alto.`));
+  if (!sex) { const e = document.createElement('div'); e.className = 'err'; e.textContent = 'Elige una opción para poder calcular la grasa.'; $('#sexf').append(e); $('#sexf').scrollIntoView({ block: 'center' }); return; }
+  if (errs.length) { document.getElementById(errs[0]).focus(); return; }
+  const first = !db.profile;
+  db.profile = { ...v, birth: Math.round(v.birth), sex, goal, about: $('#about').value.trim() };
+  if (!save()) return;
+  go(first ? 'medir' : 'resumen'); if (!first) toast('Perfil guardado.');
+}
+function exportData() {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(db, null, 1)], { type: 'application/json' }));
+  a.download = `mis-medidas-${C.today()}.json`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+// Solo se aceptan campos conocidos y con el tipo correcto
+function cleanImport(d) {
+  const p = d?.profile, n = v => isNum(v) ? v : null;
+  if (!p || !C.SITES[p.sex] || !C.GOAL_NAME[p.goal] || !isNum(p.birth) || !isNum(p.height) || !Array.isArray(d.entries)) return null;
+  const seen = new Set();
+  return {
+    profile: { sex: p.sex, goal: p.goal, birth: p.birth, height: p.height, train: n(p.train), goalWeight: n(p.goalWeight), goalFat: n(p.goalFat), about: String(p.about || '') },
+    entries: d.entries.filter(e => e && /^\d{4}-\d{2}-\d{2}$/.test(e.date) && isNum(e.id) && !seen.has(e.id) && seen.add(e.id)).map(e => {
+      const o = { id: e.id, date: e.date, note: String(e.note || ''), fatMethod: C.METHOD_NAME[e.fatMethod] ? e.fatMethod : null, folds: {} };
+      for (const k in LIMITS) o[k] = n(e[k]);
+      for (const s in C.SITE_NAME) if (Array.isArray(e.folds?.[s])) o.folds[s] = [0, 1, 2].map(i => n(e.folds[s][i]));
+      return o;
+    }),
+  };
+}
+async function importData(file) {
+  let d = null; try { d = cleanImport(JSON.parse(await file.text())); } catch {}
+  if (!d) return toast('Ese archivo no es una copia de esta app.');
+  const old = demo ? load() : db; demo = false; db = d; if (!save()) return;
+  go('resumen'); toast(`Copia recuperada: ${d.entries.length} mediciones.`, 'Deshacer', () => { db = old; save(); route(); });
+}
+
+// ---------- Navegación ----------
+const VIEWS = { resumen, analisis, historial, medir, guia, compartir, perfil };
+function go(v) { if (location.hash === '#' + v) route(); else location.hash = v; }
+function route(ev) {
+  let v = location.hash.slice(1); if (!VIEWS[v]) v = 'resumen';
+  if (!db.profile) v = 'perfil';
+  if (v !== 'medir') editing = null;
+  $('#tabs').hidden = !db.profile;
+  document.querySelectorAll('#tabs a').forEach(a => a.hash === '#' + v ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
+  VIEWS[v]();
+  demoBar();
+  scrollTo(0, 0); if (ev) view.focus({ preventScroll: true });
+}
+function keepScroll(fn) { const y = scrollY; fn(); scrollTo(0, y); }
+
+view.addEventListener('click', ev => {
+  const t = ev.target.closest('button, .pt'); if (!t) return; const d = t.dataset;
+  const press = () => t.parentNode.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', b === t));
+  if (d.metric) { metric = d.metric; press(); draw(); }
+  else if (d.method) {
+    const vals = {}; document.querySelectorAll('#form input[inputmode]').forEach(i => vals[i.id] = i.value);
+    method = d.method; press(); fatBox({ ...(t.closest('form').kept || {}), ...vals }); t.closest('form').kept = { ...(t.closest('form').kept || {}), ...vals }; saveDraft();
+  }
+  else if (d.gmode) { gMode = d.gmode; keepScroll(guia); demoBar(); $(`[data-gmode=${gMode}]`).focus({ preventScroll: true }); }
+  else if (d.pt) { gPt = d.pt; keepScroll(guia); demoBar(); $(`button[data-pt=${gPt}]`).focus({ preventScroll: true }); }
+  else if (d.ask) { ask = d.ask; press(); $('#rep').textContent = text(); }
+  else if (d.sex) { sex = d.sex; press(); }
+  else if (d.goal) { goal = d.goal; press(); }
+  else if (d.edit) { editing = Number(d.edit); go('medir'); }
+  else if (d.del) {
+    const old = db.entries; db.entries = old.filter(e => e.id !== Number(d.del)); save(); keepScroll(historial); demoBar();
+    toast('Medición borrada.', 'Deshacer', () => { db.entries = old; save(); route(); });
+  }
+  else if ('cancel' in d) { editing = null; go('historial'); }
+  else if ('share' in d) share();
+  else if ('copy' in d) copy();
+  else if ('export' in d) exportData();
+  else if ('demo' in d) { demo = true; db = demoDb(); metric = 'weight'; go('resumen'); }
+  else if ('exit' in d) { demo = false; db = load(); go('resumen'); }
+});
+function demoBar() { if (demo && !$('.demo')) view.insertAdjacentHTML('afterbegin', '<div class="demo"><div class="in"><span>Datos de ejemplo, no se guardan</span><button data-exit>Salir</button></div></div>'); }
+view.addEventListener('input', ev => {
+  if (ev.target.id === 'own') { own = ev.target.value; $('#rep').textContent = text(); }
+  if (ev.target.id === 'date') dateTouched = true;
+  if (ev.target.closest('#form')) { fatLive(); saveDraft(); }
+});
+view.addEventListener('change', ev => { if (ev.target.id === 'imp' && ev.target.files[0]) importData(ev.target.files[0]); });
+view.addEventListener('submit', ev => { ev.preventDefault(); ev.target.id === 'form' ? submitEntry() : submitProfile(); });
+addEventListener('hashchange', route);
+let rt; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(draw, 120); });
+route();
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+}
