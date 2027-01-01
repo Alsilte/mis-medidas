@@ -84,6 +84,14 @@
       });
   }
 
+  // Lo único que ve la app de dieta: el peso de los últimos meses y la última grasa medida
+  function forDiet(rows, now = today()) {
+    const since = new Date((toDay(now) - 120) * 864e5).toISOString().slice(0, 10);
+    const near = rows.filter(e => e.date >= since && e.date <= now), r1 = v => Math.round(v * 10) / 10;
+    const fat = near.filter(e => isNum(e.fat)).pop(), kg = new Map(near.filter(e => isNum(e.weight)).map(e => [e.date, r1(e.weight)]));
+    return { desde: since, pesos: [...kg].map(([fecha, v]) => ({ fecha, kg: v })), grasa: fat ? { fecha: fat.date, pct: r1(fat.fat) } : null };
+  }
+
   // La grasa solo se compara entre mediciones hechas con el mismo método
   function series(rows, key) {
     let r = rows.filter(e => isNum(e[key]));
@@ -301,6 +309,6 @@
     return L.join('\n');
   }
 
-  const api = { SITES, SITE_NAME, METHOD_NAME, GOAL_NAME, TAPE, ASKS, isNum, fmt, signed, today, dateText, daysBetween, span, mean, ageAt, fatFolds, fatTape, derive, series, weightRate, feedback, headline, report, fatRange, latest, energy, indicators, LEVELS };
+  const api = { forDiet, SITES, SITE_NAME, METHOD_NAME, GOAL_NAME, TAPE, ASKS, isNum, fmt, signed, today, dateText, daysBetween, span, mean, ageAt, fatFolds, fatTape, derive, series, weightRate, feedback, headline, report, fatRange, latest, energy, indicators, LEVELS };
   if (typeof module !== 'undefined') module.exports = api; else root.Calc = api;
 })(this);

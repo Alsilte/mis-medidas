@@ -1,6 +1,6 @@
 // Guarda la app en el móvil para que funcione sin conexión.
 // Primero pide la versión nueva; si no hay red, usa la guardada.
-const CACHE = 'medidas-3';
+const CACHE = 'medidas-4';
 const SHELL = ['./', 'index.html', 'styles.css', 'fuentes/sofia-sans.woff2', 'calc.js', 'app.js', 'cloud.js', 'firebase-config.js', 'vendor/firebase-app-compat.js', 'vendor/firebase-auth-compat.js', 'vendor/firebase-firestore-compat.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 self.addEventListener('install', e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(

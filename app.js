@@ -65,7 +65,7 @@ function sync() {
   // Una copia sin confirmar y vacía no significa que no haya nada guardado
   if (!ready && !data.entries.length && !data.profile && (snap.entries.metadata.fromCache || snap.profile.metadata.fromCache)) return;
   const first = !ready, before = JSON.stringify(server);
-  server = data; ready = true; clearTimeout(slow);
+  server = data; ready = true; clearTimeout(slow); sendDiet();
   if (CUENTA && !moved && !snap.entries.metadata.fromCache && !snap.profile.metadata.fromCache) setTimeout(moveOld);
   if (demo) return;
   if (first) { db = stored(); return route(); }
@@ -81,13 +81,42 @@ function listen() {
   const lost = () => say('Se ha perdido la conexión con tus datos. Cierra la página y vuelve a abrirla.');
   stop = [store.collection('entries').limit(1000).onSnapshot(s => { snap.entries = s; sync(); }, lost),
     store.doc('profile/me').onSnapshot(s => { snap.profile = s; sync(); }, lost)];
+  if (store.diet) stop.push(store.diet.on(code => { diet = code; sendDiet(); const box = $('#diet'); if (box) box.innerHTML = dietBox(); }));
+}
+
+// ---------- App de dieta ----------
+let diet = null, sent = '';
+const dietData = () => C.forDiet(C.derive(server.profile, server.entries));
+// Solo con datos confirmados por el servidor: un dispositivo atrasado no debe enviar pesos viejos
+function sendDiet() {
+  if (!diet || !ready || snap.entries.metadata.fromCache || snap.profile.metadata.fromCache) return;
+  const datos = JSON.stringify(dietData()), now = diet + datos;
+  if (now === sent) return;
+  sent = now; store.diet.send(diet, datos).catch(() => { sent = ''; });
+}
+function dietBox() {
+  const d = dietData(), w = d.pesos[d.pesos.length - 1];
+  if (!diet) return `<h2>App de dieta</h2><p>Tu app de dieta puede leer de aquí tu peso y tu última grasa medida, para no apuntarlos dos veces. No verá nada más.</p>
+    <div class="row"><button class="btn main" type="button" data-diet="on">Conectar con la dieta</button></div>`;
+  return `<h2>App de dieta</h2><p>Comparte ${w ? `tu peso (el último, ${fmt(w.kg)} kg del ${C.dateText(w.fecha)})` : 'tu peso, en cuanto apuntes uno'} y tu grasa${d.grasa ? ` (${fmt(d.grasa.pct)} %)` : ', cuando la midas'}.</p>
+    <p>Para conectarla, copia el código y pégalo en la app de dieta, en Ajustes, «Mis medidas». Solo hace falta una vez. No se lo pases a nadie: con él se ven esos dos datos.</p>
+    <div class="row"><button class="btn main" type="button" data-diet="copy">Copiar código</button><button class="btn" type="button" data-diet="off">Dejar de compartir</button></div>`;
+}
+async function dietDo(how) {
+  if (how === 'copy') return await copyText(diet) ? toast('Código copiado. Pégalo en la app de dieta.') : toast('No se ha podido copiar el código.');
+  if (!navigator.onLine) return toast('Conéctate a internet para hacer este cambio.');
+  try {
+    if (how === 'off') { await store.diet.stop(diet); return toast('La app de dieta ya no puede leer tus datos.'); }
+    const code = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    await store.diet.connect(code, JSON.stringify(dietData())); toast('Listo. Copia el código y pégalo en la app de dieta.');
+  } catch { toast('No se ha podido hacer el cambio. Prueba otra vez.'); }
 }
 async function connect() {
   slow = setTimeout(() => { if (!ready && !login) say('Está tardando más de lo normal. En cuanto haya conexión, tus medidas aparecerán solas.'); }, 10000);
   if (CUENTA) return CUENTA.onUser(u => {
     if (leaving || (u && user && u.uid === user.uid)) return;
     stop.forEach(f => f?.()); stop = [];
-    user = u; login = !u; ready = false; server = emptyDb(); snap.profile = snap.entries = null; if (!demo) db = emptyDb();
+    user = u; login = !u; ready = false; diet = null; sent = ''; server = emptyDb(); snap.profile = snap.entries = null; if (!demo) db = emptyDb();
     store = u ? CUENTA.store(u.uid) : null;
     if (u) { demo = false; db = emptyDb(); notice = 'Cargando tus medidas…'; }
     route(); if (u) listen();
@@ -502,16 +531,14 @@ function compartir() {
     <p class="small mute" style="margin-top:14px">El informe no lleva tu nombre. Al enviarlo, Google lo trata según la privacidad de tu cuenta de Gemini. Es orientación, no consejo médico.</p></section></div>`;
   $('#rep').textContent = text();
 }
-async function copy() {
-  const t = text();
-  try { await navigator.clipboard.writeText(t); }
+async function copyText(t) {
+  try { await navigator.clipboard.writeText(t); return true; }
   catch {
     const a = document.createElement('textarea'); a.value = t; a.style.cssText = 'position:fixed;opacity:0'; document.body.append(a); a.select();
-    const ok = document.execCommand('copy'); a.remove();
-    if (!ok) return toast('No se ha podido copiar. Selecciona el texto de abajo y cópialo a mano.');
+    const ok = document.execCommand('copy'); a.remove(); return ok;
   }
-  toast('Informe copiado. Pégalo en Gemini.');
 }
+const copy = async () => toast(await copyText(text()) ? 'Informe copiado. Pégalo en Gemini.' : 'No se ha podido copiar. Selecciona el texto de abajo y cópialo a mano.');
 async function saveFile(filename, data) {
   if (!CLAUDE) {
     const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([data])); a.download = filename; a.click();
@@ -541,6 +568,7 @@ function perfil() {
     <div class="grid" style="margin-top:18px">${field('goalWeight', 'Peso objetivo', 'kg', show(p?.goalWeight), 'opcional')}${field('goalFat', 'Grasa objetivo', '%', show(p?.goalFat), 'opcional')}</div>
     <div class="f" style="margin-top:18px"><label for="about">Algo que Gemini deba saber</label><textarea id="about" rows="2" placeholder="Lesiones, alergias, horarios, tipo de entreno">${esc(p?.about)}</textarea></div>
     <div style="margin-top:22px"><button class="btn main" type="submit">${first ? 'Empezar' : 'Guardar perfil'}</button></div></section></form>` +
+  (store?.diet && !demo ? `<div class="in" style="margin-top:14px"><section id="diet">${dietBox()}</section></div>` : '') +
   `<div class="in" style="margin-top:14px"><section class="two"><div><h2>${CUENTA ? 'Tu cuenta' : 'Copia de seguridad'}</h2><p>${CUENTA && !demo ? `Has entrado como ${esc(user?.email)}. ${snap.entries?.metadata.hasPendingWrites ? 'Hay cambios esperando conexión para subir.' : 'Tus medidas están guardadas en internet.'} Si cambias de móvil, entra con el mismo correo y aparecerán.` : CLAUDE ? 'Tus medidas se guardan en tu cuenta de Claude y las ves en cualquier dispositivo donde entres con ella. Solo se borran si borras este artifact.' : 'Tus datos están solo en este dispositivo. Si borras los datos del navegador, se pierden. Guarda una copia de vez en cuando.'} Al cargar una, sus mediciones se suman a las que ya tienes.</p>
       <div class="row">${first || demo ? '' : '<button class="btn" data-export>Guardar copia</button>'}<label class="btn" for="imp" style="cursor:pointer">Cargar copia</label><input type="file" id="imp" accept=".json,application/json" hidden>${CUENTA && !demo ? '<button class="btn" data-leave>Cerrar sesión</button>' : ''}</div></div>
     <div><h2>Tenerla como app</h2><p>${CLAUDE ? 'Guarda el enlace en la pantalla de inicio del móvil desde el menú del navegador. Ábrela siempre con tu cuenta de Claude.' : `En Android, abre el menú de Chrome y toca «Añadir a pantalla de inicio». En iPhone, toca Compartir en Safari y luego «Añadir a pantalla de inicio».${CUENTA ? '' : ' En iPhone hazlo antes de apuntar nada: la app instalada guarda sus datos aparte.'}`}</p></div></section></div>`;
@@ -634,6 +662,7 @@ view.addEventListener('click', ev => {
   else if ('copy' in d) copy();
   else if ('create' in d) access('create');
   else if ('reset' in d) access('reset');
+  else if (d.diet) dietDo(d.diet);
   else if ('leave' in d) leave();
   else if ('export' in d) exportData();
   else if ('file' in d) saveFile('mi-progreso.txt', text());

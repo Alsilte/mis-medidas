@@ -19,6 +19,13 @@ if (self.FIREBASE && self.firebase) {
       const base = 'users/' + uid + '/', live = q => (next, err) => q.onSnapshot({ includeMetadataChanges: true }, next, err);
       return {
         doc: p => { const d = fs.doc(base + p); return { set: v => d.set(v), delete: () => d.delete(), onSnapshot: live(d) }; },
+        // Ficha aparte para la app de dieta: la lee quien tenga el código, que es imposible de adivinar
+        diet: {
+          on: next => fs.doc(base + 'profile/dieta').onSnapshot(s => next(s.exists ? s.data().codigo : null), () => {}),
+          connect: (code, datos) => fs.batch().set(fs.doc(base + 'profile/dieta'), { codigo: code }).set(fs.doc('compartido/' + code), { uid, datos }).commit(),
+          send: (code, datos) => fs.doc('compartido/' + code).set({ uid, datos }),
+          stop: code => fs.batch().delete(fs.doc('compartido/' + code)).delete(fs.doc(base + 'profile/dieta')).commit(),
+        },
         collection: c => ({ limit: n => ({ onSnapshot: live(fs.collection(base + c).limit(n)) }) }),
       };
     },

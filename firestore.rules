@@ -5,5 +5,16 @@ service cloud.firestore {
     match /users/{uid}/{document=**} {
       allow read, write: if request.auth != null && request.auth.uid == uid;
     }
+    // Peso y grasa para la app de dieta. Se lee solo con el código completo (43 caracteres al azar):
+    // no se pueden listar ni buscar. Solo escribe su dueño.
+    match /compartido/{codigo} {
+      allow get: if true;
+      allow create: if request.auth != null && codigo.matches('^[A-Za-z0-9_-]{43}$') && mia(request.resource.data);
+      allow update: if request.auth != null && resource.data.uid == request.auth.uid && mia(request.resource.data);
+      allow delete: if request.auth != null && resource.data.uid == request.auth.uid;
+    }
+    function mia(d) {
+      return d.keys().hasOnly(['uid', 'datos']) && d.uid == request.auth.uid && d.datos is string && d.datos.size() < 20000;
+    }
   }
 }
